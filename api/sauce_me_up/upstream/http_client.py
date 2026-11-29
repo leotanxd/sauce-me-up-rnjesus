@@ -3,8 +3,9 @@
 Owns the whole transport policy in one place: descriptive User-Agent,
 per-attempt timeouts, exponential backoff with jitter, honoring the
 upstream's Retry-After header, hard deadline support, and mapping HTTP
-statuses to exceptions (404 -> ResourceNotFoundError, 401/403 ->
-RuntimeError, 429/5xx and network errors -> retried, then RuntimeError).
+statuses to exceptions (404 -> ResourceNotFoundError, 401 ->
+RuntimeError, 403/429 -> UpstreamBlocked with a process-wide cooldown,
+5xx and network errors -> retried, then RuntimeError).
 
 The wire itself is a pooled httpx client (Package 3): connections are
 kept alive and reused across calls instead of paying a fresh TCP+TLS
@@ -17,13 +18,17 @@ Two process-wide protections live here too, because every upstream
 call (search, detail, CDN config) funnels through get_json:
 
 - A shared cooldown: a 429 (or 403) response puts the whole process
-  into a cooldown window during which new calls fail fast instead of
-  each retrying independently into the storm. The window is driven by
-  observed signals only (the response's Retry-After and the client's
-  own backoff), never by an assumed quota figure.
+  into a cooldown window during which new calls fail fast with
+  UpstreamBlocked instead of each retrying independently into the
+  storm. A 429 is never retried per-request — the first one raises
+  blocked and the process cools down. The window is driven by
+  observed signals (the response's Retry-After, the client's own
+  backoff) over a configured floor, capped at a configured maximum.
 - A global token-bucket budget: upstream *requests* (one token per
-  attempt) are bounded in rate no matter how many visitors arrive;
-  exhaustion fails fast and surfaces upstream as the usual errors.
+  attempt) are bounded in rate no matter how many visitors arrive.
+  When the bucket is empty a call waits for the next token — unless
+  waiting would overrun its deadline, in which case it raises
+  UpstreamBlocked instead.
 """
 
 import json
@@ -32,11 +37,13 @@ import random
 import threading
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 import httpx
 
 from sauce_me_up.request_context import RequestIdLogFilter
-from sauce_me_up.upstream.errors import ResourceNotFoundError
+from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
 
 logger = logging.getLogger(__name__)
 logger.addFilter(RequestIdLogFilter())
@@ -50,14 +57,16 @@ MAX_JITTER_SECONDS = 1
 
 # Defaults mirror sauce_me_up.config.Settings (the composition root
 # passes the Settings values in explicitly; these keep direct
-# construction — CLI, tests — on the same conservative values). The
-# budget numbers are deliberately generous starting values, sized
-# without any assumed upstream quota; they exist to bound request
-# storms, and Package 4's metrics are the tool for tightening them.
-DEFAULT_COOLDOWN_SECONDS = 5.0
-DEFAULT_FORBIDDEN_COOLDOWN_SECONDS = 300.0
-DEFAULT_BUDGET_RATE_PER_MINUTE = 120.0
-DEFAULT_BUDGET_BURST = 40
+# construction — CLI, tests — on the same values). The cooldown floor
+# and the budget follow REDUCE_502_ERRORS.md §2.1 as Leo ruled
+# (2026-11-28): a 429 pauses all upstream calls for at least 30 s, a
+# 403 for 60 s, no cooldown exceeds 300 s, and the request budget is
+# a waiting token bucket at 15/min with a burst of 5.
+DEFAULT_COOLDOWN_SECONDS = 30.0
+DEFAULT_FORBIDDEN_COOLDOWN_SECONDS = 60.0
+MAX_COOLDOWN_SECONDS = 300.0
+DEFAULT_BUDGET_RATE_PER_MINUTE = 15.0
+DEFAULT_BUDGET_BURST = 5
 
 
 class _PooledTransport:
@@ -147,10 +156,10 @@ class JsonHttpClient:
     # -- Shared cooldown ----------------------------------------------
     # Set by whichever call observes a 429/403; checked once at the
     # start of each get_json. A call already inside its retry loop is
-    # NOT interrupted — it is honouring Retry-After/backoff sleeps
-    # itself, and in real time those sleeps run at least as long as
-    # the cooldown its own 429 set. New calls are the storm risk, so
-    # new calls are what fail fast.
+    # NOT interrupted — it is honouring backoff sleeps itself for
+    # retryable (5xx/network) failures. New calls are the storm risk,
+    # so new calls are what fail fast, as UpstreamBlocked carrying
+    # the remaining window as its retry_after.
 
     def _set_cooldown(self, seconds: float) -> None:
         with self._state_lock:
@@ -166,11 +175,9 @@ class JsonHttpClient:
     def _check_cooldown(self) -> None:
         with self._state_lock:
             until = self._cooldown_until
-        if self._clock() < until:
-            raise RuntimeError(
-                "Upstream asked this client to slow down (rate-limit "
-                "cooldown in effect); failing fast instead of retrying."
-            )
+        remaining = until - self._clock()
+        if remaining > 0:
+            raise UpstreamBlocked(remaining)
 
     def cooldown_until(self) -> float | None:
         """Wall-clock time the current cooldown ends, or None.
@@ -186,31 +193,43 @@ class JsonHttpClient:
         return time.time() + remaining
 
     # -- Global request budget -----------------------------------------
-    # One token per upstream *attempt* (retries spend real requests,
-    # so they spend tokens). Refills continuously at the configured
-    # rate up to the burst cap. Exhaustion raises immediately — the
-    # pick layer maps that to its existing 502/retry behaviour.
+    # A token bucket: one token per upstream *attempt* (retries spend
+    # real requests, so they spend tokens), refilling continuously at
+    # the configured rate up to the burst cap. When the bucket is
+    # empty the caller WAITS for the next token (in short sleeps, so
+    # the refill math stays honest) — unless waiting would overrun
+    # the caller's deadline, in which case it raises UpstreamBlocked
+    # carrying the wait as its retry_after. (REDUCE_502_ERRORS.md
+    # §2.1's TokenBucket, with Leo's 2026-11-28 numbers ruling.)
 
-    def _consume_budget_token(self) -> None:
+    def _consume_budget_token(self, deadline: float | None = None) -> None:
         rate = self._budget_rate_per_minute
         if rate is None or rate <= 0:
             return  # budget disabled
-        with self._state_lock:
-            now = self._clock()
-            elapsed = now - self._budget_updated_at
-            self._budget_updated_at = now
-            self._budget_tokens = min(
-                float(self._budget_burst),
-                self._budget_tokens + elapsed * rate / 60.0,
-            )
-            if self._budget_tokens < 1.0:
+        while True:
+            with self._state_lock:
+                now = self._clock()
+                elapsed = now - self._budget_updated_at
+                self._budget_updated_at = now
+                self._budget_tokens = min(
+                    float(self._budget_burst),
+                    self._budget_tokens + elapsed * rate / 60.0,
+                )
+                # The epsilon matters: as the shortfall shrinks,
+                # the wait it implies falls below the resolution of
+                # any real clock, the clock stops advancing between
+                # iterations, and the loop would spin forever on a
+                # sub-nanotoken remainder. A shortfall this small is
+                # not a rate limit in any meaningful sense.
+                if self._budget_tokens >= 1.0 - 1e-9:
+                    self._budget_tokens = max(0.0, self._budget_tokens - 1.0)
+                    return
+                wait = (1.0 - self._budget_tokens) * 60.0 / rate
+            if deadline is not None and time.monotonic() + wait > deadline:
                 if self._metrics is not None:
                     self._metrics.budget_exhausted()
-                raise RuntimeError(
-                    "Upstream request budget exhausted; failing fast "
-                    "to bound total upstream pressure."
-                )
-            self._budget_tokens -= 1.0
+                raise UpstreamBlocked(wait)
+            time.sleep(min(wait, 1.0))
 
     def _retry_delay(self, attempt: int) -> float:
         """Calculate exponential backoff with random jitter."""
@@ -220,15 +239,26 @@ class JsonHttpClient:
 
     @staticmethod
     def _retry_after_seconds(headers: Mapping | None) -> float | None:
-        """The response's Retry-After as seconds, if it parses as one."""
+        """The response's Retry-After as seconds, if it parses as one.
+
+        Both wire forms are honoured: a bare number of seconds, or an
+        HTTP-date (converted to seconds from now, never negative).
+        """
         if headers is None:
             return None
         retry_after = headers.get("Retry-After")
         if not retry_after:
             return None
         try:
-            return float(retry_after)
+            return max(0.0, float(retry_after))
         except ValueError:
+            pass
+        try:
+            when = parsedate_to_datetime(retry_after)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            return max(0.0, (when - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError):
             return None
 
     @staticmethod
@@ -284,8 +314,9 @@ class JsonHttpClient:
             if left is not None and left <= 0:
                 raise RuntimeError("Upstream request deadline exceeded.")
             # Every attempt spends a real upstream request, so every
-            # attempt spends a budget token; exhaustion fails fast.
-            self._consume_budget_token()
+            # attempt spends a budget token; the bucket waits for a
+            # token unless that would overrun the deadline.
+            self._consume_budget_token(deadline)
             timeout = (
                 REQUEST_TIMEOUT_SECONDS
                 if left is None
@@ -346,40 +377,43 @@ class JsonHttpClient:
 
             if status_code == 403:
                 # A refusal is not transient per-request noise:
-                # put the whole process into the long cooldown so
-                # subsequent calls fail fast instead of hammering
-                # a door that just closed.
+                # put the whole process into the forbidden cooldown
+                # so subsequent calls fail fast instead of hammering
+                # a door that just closed, and surface THIS call as
+                # blocked too — the pick layer maps it to a 503.
                 self._set_cooldown(self._forbidden_cooldown_seconds)
                 logger.warning(
                     "Upstream returned 403; entering a %ss cooldown "
                     "during which new upstream calls fail fast.",
                     self._forbidden_cooldown_seconds,
                 )
-                raise RuntimeError(
-                    "The API refused the request. This endpoint may be "
-                    "restricted or unavailable to this client."
-                )
+                raise UpstreamBlocked(self._forbidden_cooldown_seconds)
 
             if status_code == 429:
-                # Signal-driven, never quota-assumed: cool down
-                # for the longest of the upstream's Retry-After,
-                # this attempt's own backoff, and the configured
-                # floor. Set on every 429 — retried or final — so
-                # the NEXT call fails fast whichever attempt the
-                # storm was observed on. This call's own retries
-                # are unaffected (the check is entry-only).
+                # Never retried per-request: retrying into a rate
+                # limit multiplies load exactly when the upstream is
+                # struggling. Set the shared cooldown — the longest
+                # of the upstream's Retry-After, this attempt's own
+                # backoff, and the configured floor, capped at the
+                # configured maximum — and raise blocked, so this
+                # call and every new call pause together.
                 retry_after = self._retry_after_seconds(response.headers)
-                self._set_cooldown(
+                cooldown = min(
+                    MAX_COOLDOWN_SECONDS,
                     max(
                         retry_after or 0.0,
                         self._retry_delay(attempt),
                         self._cooldown_default_seconds,
-                    )
+                    ),
                 )
+                self._set_cooldown(cooldown)
+                logger.warning(
+                    "Upstream returned 429; pausing upstream calls for %ss.",
+                    int(cooldown),
+                )
+                raise UpstreamBlocked(cooldown) from None
 
-            if (status_code == 429 or 500 <= status_code < 600) and (
-                attempt < MAX_RETRIES
-            ):
+            if (500 <= status_code < 600) and attempt < MAX_RETRIES:
                 logger.warning(
                     "Upstream HTTP %s on attempt %s; retrying.",
                     status_code,

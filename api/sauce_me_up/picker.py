@@ -20,7 +20,7 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from fastapi import HTTPException
 
 from sauce_me_up.request_context import RequestIdLogFilter
-from sauce_me_up.upstream.errors import ResourceNotFoundError
+from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
 from sauce_me_up.upstream.models import GalleryDetail
 from sauce_me_up.upstream.pools import FeedMode
 
@@ -55,6 +55,14 @@ class SaucePicker:
         # — never across the fetch itself.
         self._detail_flights: dict[int, Future] = {}
         self._detail_flights_lock = threading.Lock()
+        # Global concurrent-batch cap (REDUCE_502_ERRORS.md §1.4):
+        # at most this many batch() calls run at once, across all
+        # modes; extra callers get a fast 503 instead of queueing
+        # behind slow upstream work. Distinct from batch_concurrency
+        # (threads WITHIN one batch). /next is not capped.
+        self._batch_slots = threading.BoundedSemaphore(
+            max(1, settings.max_concurrent_batches)
+        )
 
     def _get_detail(
         self, gallery_id: int, deadline: float | None = None
@@ -104,7 +112,8 @@ class SaucePicker:
         # Waiter: share the owner's fetch, but only until OUR
         # deadline — the fetch continues for the other callers, and
         # this caller treats the wait the way it treats any other
-        # transient detail failure (re-roll / 502 upstream).
+        # transient detail failure (the candidate is served
+        # unverified — see next()).
         try:
             timeout = (
                 None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -130,10 +139,11 @@ class SaucePicker:
     ) -> SauceOut:
         """Shape one feed item and return it.
 
-        Shared by the normal verified serve and the last-resort
-        unverified fallback (which passes GalleryDetail.empty). The
-        gallery's ID was remembered at reservation time in next() —
-        this method does no store bookkeeping.
+        Shared by the normal verified serve and the unverified
+        serve on a transient detail failure (which passes
+        GalleryDetail.empty). The gallery's ID was remembered at
+        reservation time in next() — this method does no store
+        bookkeeping.
         """
         gallery_id = gallery.id
         first_path = detail.first_media_path(gallery)
@@ -179,19 +189,15 @@ class SaucePicker:
         # the detail fetch, and the media-URL build all run outside
         # the lock (the pool, detail cache, and CDN builder lock
         # themselves). A candidate that earns a verdict (non-English,
-        # detail 404, or the transient-failure fallback) keeps its
-        # reservation; if the pick raises outright, every reservation
-        # it made is released, leaving the window as it found it.
+        # detail 404) keeps its reservation, as does one served
+        # unverified after a transient detail failure (it WAS served);
+        # if the pick raises outright, every reservation it made is
+        # released, leaving the window as it found it.
         if deadline is None:
             deadline = time.monotonic() + self._settings.pick_budget_seconds
 
-        # A candidate whose detail fetch fails transiently is kept as
-        # a last-resort fallback (see the end of this method): re-roll
-        # for a verified pick first, and only serve unverified if
-        # every attempt fails. A detail 404 is never a fallback — the
-        # gallery effectively doesn't exist upstream.
-        fallback: tuple | None = None
         reserved: list[int] = []
+        draw_failures = 0
 
         try:
             for _attempt in range(8):
@@ -202,11 +208,28 @@ class SaucePicker:
                         deadline=deadline, mode=mode
                     )
                     gallery_id = gallery.id
-                except Exception as error:  # upstream failure / bad payload
-                    logger.warning("Pick failed: %s", error)
+                except UpstreamBlocked as blocked:
+                    # The upstream is rate-limiting or refusing us:
+                    # surface a 503 with the cooldown as Retry-After
+                    # instead of a 502, and never count it as a draw
+                    # failure or retry into the storm.
                     raise HTTPException(
-                        status_code=502, detail=self._settings.upstream_502_text
-                    ) from error
+                        status_code=503,
+                        detail="The upstream source is busy. Please retry shortly.",
+                        headers={"Retry-After": str(max(1, int(blocked.retry_after)))},
+                    ) from blocked
+                except Exception as error:  # upstream failure / bad payload
+                    # A failed draw counts as one attempt and the
+                    # loop continues; only the SECOND failed draw
+                    # fails the pick (REDUCE_502_ERRORS.md §1.2a).
+                    draw_failures += 1
+                    logger.warning("Pick draw failed (%s/2): %s", draw_failures, error)
+                    if draw_failures >= 2:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=self._settings.upstream_502_text,
+                        ) from error
+                    continue
 
                 # Check-and-reserve: the one atomic unit.
                 with self._recent.lock:
@@ -227,19 +250,33 @@ class SaucePicker:
                         self._metrics.pick_rerolled()
                     continue
                 except Exception as error:
-                    # Transient failure (the transport already retried
-                    # this gallery): substitute a different gallery
-                    # instead of serving this one unverified.
+                    # Transient upstream failure. The search already
+                    # filtered language:english, so serve this
+                    # candidate unverified (page_count unknown)
+                    # instead of re-rolling: re-rolls cost more
+                    # upstream calls exactly when the upstream is
+                    # struggling, and end in a 502. An UpstreamBlocked
+                    # lands here deliberately too — the pool still
+                    # handed us a candidate, so serving it unverified
+                    # beats failing the pick (MD §2.2).
                     logger.warning(
-                        "Detail fetch for gallery %s failed (%s); re-rolling.",
+                        "Detail fetch for gallery %s failed (%s); "
+                        "serving without verification.",
                         gallery_id,
                         error,
                     )
                     if self._metrics is not None:
-                        self._metrics.pick_rerolled()
-                    if fallback is None:
-                        fallback = (gallery, gallery_id)
-                    continue
+                        self._metrics.pick_fallback()
+                    # NOTE: this path serves a candidate with NO
+                    # detail. Any future tag blocklist or other
+                    # safety filter must run BEFORE this path,
+                    # because nothing here has seen the gallery's
+                    # tags. (No such filter exists today.)
+                    return self._serve(
+                        gallery,
+                        GalleryDetail.empty(gallery_id),
+                        deadline=deadline,
+                    )
 
                 if detail.is_english is False:
                     if self._metrics is not None:
@@ -250,45 +287,40 @@ class SaucePicker:
                     self._metrics.pick_served()
                 return self._serve(gallery, detail, deadline=deadline)
 
-            if fallback is not None:
-                # Every attempt failed to verify: serve the first
-                # transiently-failed candidate unverified rather than
-                # hard-failing the feed. Accepted on the search filter
-                # alone — visible in logs so silent degradation is
-                # noticed.
-                gallery, gallery_id = fallback
-                logger.warning(
-                    "Serving gallery %s without detail verification.",
-                    gallery_id,
-                )
-                if self._metrics is not None:
-                    self._metrics.pick_fallback()
-                return self._serve(
-                    gallery,
-                    GalleryDetail.empty(gallery_id),
-                    deadline=deadline,
-                )
-
             raise HTTPException(
                 status_code=502,
                 detail="Could not find a new English-language gallery in time. Please retry.",
             )
-        except HTTPException:
-            if self._metrics is not None:
+        except Exception as error:
+            # The pick_error metric keeps its HTTP-only semantics
+            # (today only mapped failures count); the reservation
+            # release below covers ANY exception (MD §1.2b) — a
+            # failed pick remembers nothing, even when the failure
+            # is a non-HTTP error escaping _serve.
+            if isinstance(error, HTTPException) and self._metrics is not None:
                 self._metrics.pick_error()
-            # A failed pick remembers nothing: release its reservations.
             for gallery_id in reserved:
                 self._recent.forget(gallery_id)
             raise
 
     def batch(self, n: int, mode: FeedMode = FeedMode.RANDOM) -> BatchOut:
-        # Package 4: every batch's wall time lands in the metrics
-        # duration summary, however the batch ends (served, partial,
-        # or the all-failed 502 below).
+        # Global batch cap (§1.4): a rejected batch raises BEFORE the
+        # timed section, so the duration metric observes admitted
+        # batches only and the 503 is genuinely fast.
+        if not self._batch_slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=503,
+                detail="The service is busy. Please retry shortly.",
+                headers={"Retry-After": "3"},
+            )
+        # Package 4: every admitted batch's wall time lands in the
+        # metrics duration summary, however the batch ends (served,
+        # partial, or the all-failed error below).
         started = time.monotonic()
         try:
             return self._batch(n, mode)
         finally:
+            self._batch_slots.release()
             if self._metrics is not None:
                 self._metrics.observe_batch_duration(time.monotonic() - started)
 
@@ -303,8 +335,11 @@ class SaucePicker:
         # Submission is lazy, mirroring the old sequential accounting:
         # the deadline is checked before each new submission, and a
         # cut adds one error and stops submitting; results are
-        # collected in submission order, each pick's 502 adding an
-        # error. The shared deadline is passed to every pick.
+        # collected in submission order, each pick's failure adding an
+        # error. Each pick's deadline is the batch deadline CAPPED at
+        # submit-time + the pick budget (plan-502-reduction A3), so a
+        # pick inside a batch gets the same 20s bound as a /next —
+        # the batch deadline alone no longer overrides it.
         #
         # Collection is hardened two ways. Each future is awaited
         # with at most the time left in the batch budget, so one
@@ -320,6 +355,7 @@ class SaucePicker:
         cap = max(1, self._settings.batch_concurrency)
         items: list[SauceOut] = []
         errors = 0
+        last_http_error: HTTPException | None = None
         executor = ThreadPoolExecutor(max_workers=cap)
         try:
             in_flight: deque[Future] = deque()
@@ -335,11 +371,15 @@ class SaucePicker:
                     # context in so the picks' log lines carry this
                     # request's ID (Package 4).
                     context = contextvars.copy_context()
+                    pick_deadline = min(
+                        deadline,
+                        time.monotonic() + self._settings.pick_budget_seconds,
+                    )
                     in_flight.append(
                         executor.submit(
                             context.run,
                             self.next,
-                            deadline=deadline,
+                            deadline=pick_deadline,
                             mode=mode,
                         )
                     )
@@ -350,8 +390,9 @@ class SaucePicker:
                 try:
                     remaining = max(0.0, deadline - time.monotonic())
                     items.append(future.result(timeout=remaining))
-                except HTTPException:
+                except HTTPException as error:
                     errors += 1
+                    last_http_error = error
                 except Exception as error:
                     # Bounded-wait timeout, or a non-HTTP failure
                     # next() didn't map: a counted error either way.
@@ -360,6 +401,11 @@ class SaucePicker:
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
         if not items:
+            # If the picks failed because the upstream is blocked,
+            # surface the last pick's 503 (with its Retry-After)
+            # rather than masking it as a generic 502.
+            if last_http_error is not None and last_http_error.status_code == 503:
+                raise last_http_error
             raise HTTPException(
                 status_code=502, detail="Upstream returned no galleries."
             )
@@ -379,6 +425,12 @@ class SaucePicker:
             detail = self._get_detail(gallery_id, deadline=deadline)
         except ResourceNotFoundError as error:
             raise HTTPException(status_code=404, detail="Gallery not found.") from error
+        except UpstreamBlocked as blocked:
+            raise HTTPException(
+                status_code=503,
+                detail="The upstream source is busy. Please retry shortly.",
+                headers={"Retry-After": str(max(1, int(blocked.retry_after)))},
+            ) from blocked
         except Exception as error:
             logger.warning("Detail fetch for %s failed: %s", gallery_id, error)
             raise HTTPException(

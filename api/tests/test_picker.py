@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from sauce_me_up.config import Settings
 from sauce_me_up.stores import RecentServedStore
-from sauce_me_up.upstream.errors import ResourceNotFoundError
+from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
 from sauce_me_up.upstream.http_client import JsonHttpClient
 from sauce_me_up.upstream.models import GallerySummary
 from sauce_me_up.upstream.pools import FeedMode, SearchPool
@@ -49,16 +49,36 @@ def test_recent_duplicate_is_skipped_before_any_detail_fetch():
 
 
 def test_draw_failure_maps_to_502():
-    picker = make_picker(FakeClient(draws=[RuntimeError("upstream down")]))
+    recent = RecentServedStore()
+    client = FakeClient(draws=[RuntimeError("upstream down")])
+    picker = make_picker(client, recent=recent)
     with pytest.raises(HTTPException) as excinfo:
         picker.next()
     assert excinfo.value.status_code == 502
+    # The first failed draw counts as an attempt and is retried
+    # (MD §1.2a): the 502 lands only on the SECOND consecutive
+    # draw failure (here, the exhausted queue failing again).
+    assert client.draw_calls == 2
+    # A failed draw never reserves anything.
+    assert len(recent._ids) == 0
 
 
-def test_detail_transient_failure_rerolls_to_a_verified_pick():
+def test_first_draw_failure_is_retried_and_can_still_serve():
+    client = FakeClient(draws=[RuntimeError("upstream hiccup"), 1])
+    picker = make_picker(client)
+    assert picker.next().id == 1
+    assert client.draw_calls == 2
+
+
+def test_detail_transient_failure_serves_that_gallery_unverified():
     client = FakeClient(draws=[1, 2], details={1: TRANSIENT})
     picker = make_picker(client)
-    assert picker.next().id == 2
+    item = picker.next()
+    # Served at once on the search filter alone (MD §1.1): no
+    # re-roll, so the second draw is never spent.
+    assert item.id == 1
+    assert item.page_count is None  # unverified: no detail, no count
+    assert client.draw_calls == 1
 
 
 def test_detail_404_is_never_served():
@@ -71,8 +91,9 @@ def test_all_transient_failures_serve_the_first_unverified_once():
     client = FakeClient(draws=[1, 2] * 4, details={1: TRANSIENT, 2: TRANSIENT})
     picker = make_picker(client)
     item = picker.next()
-    assert item.id == 1  # the first transient failure, as the fallback
+    assert item.id == 1  # the first candidate, served immediately
     assert item.page_count is None  # unverified: no detail, no count
+    assert client.draw_calls == 1  # no re-rolls were spent
 
 
 def test_all_404_raises_502_and_remembers_nothing():
@@ -138,10 +159,14 @@ def test_pages_url_build_failure_is_all_or_nothing_502():
 
 
 def test_verdict_candidates_keep_their_reservations():
-    # A transiently-failed candidate is a bad redraw candidate: its
-    # reservation is kept even though another gallery was served.
+    # A non-English candidate earns a verdict: its reservation is
+    # kept even though another gallery was served, so the window
+    # doesn't hand it out again on the next pick.
     recent = RecentServedStore()
-    client = FakeClient(draws=[1, 2], details={1: TRANSIENT})
+    client = FakeClient(
+        draws=[1, 2],
+        details={1: make_detail(1, languages=("japanese",))},
+    )
     picker = make_picker(client, recent=recent)
     assert picker.next().id == 2
     assert 1 in recent
@@ -163,7 +188,12 @@ def test_parallel_batch_of_ten_is_unique_and_faster_than_sequential():
 def test_concurrent_batches_never_serve_a_duplicate():
     recent = RecentServedStore()
     client = FakeClient(draws=list(range(1, 400)))
-    picker = make_picker(client, recent=recent)
+    # The global batch cap (§1.4, default 3) would 503 most of these
+    # 8 threads on purpose; this test pins duplicate-freedom under
+    # concurrency, so its picker admits all 8. Assertions unchanged.
+    picker = make_picker(
+        client, recent=recent, settings=Settings(max_concurrent_batches=8)
+    )
     served: list[int] = []
     failures: list[Exception] = []
 
@@ -213,6 +243,124 @@ def test_batch_non_http_exception_is_a_counted_error_not_a_500():
     result = picker.batch(3)
     assert result.errors == 1
     assert sorted(item.id for item in result.items) == [1, 3]
+
+
+def test_non_http_pick_failure_releases_its_reservation():
+    # MD §1.2b: a pick that fails with a NON-HTTP exception (here a
+    # RuntimeError from URL building inside _serve) must release its
+    # reservation just like a mapped HTTP failure does.
+    recent = RecentServedStore()
+    picker = make_picker(_UrlBoomClient(draws=[2]), recent=recent)
+    with pytest.raises(RuntimeError):
+        picker.next()
+    assert 2 not in recent
+
+
+# --- 502-MD delta: blocked upstream (503), batch cap, pick cap -----------
+
+
+def test_blocked_draw_maps_to_503_with_retry_after():
+    client = FakeClient(draws=[UpstreamBlocked(42.0)])
+    picker = make_picker(client)
+    with pytest.raises(HTTPException) as excinfo:
+        picker.next()
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers["Retry-After"] == "42"
+    # Blocked is not a draw failure: no retry was spent on it.
+    assert client.draw_calls == 1
+
+
+def test_blocked_detail_is_served_unverified():
+    # MD §2.2 via §1.1: the pool handed us a candidate, so a blocked
+    # detail fetch serves it unverified instead of failing the pick.
+    client = FakeClient(draws=[1], details={1: UpstreamBlocked(5.0)})
+    picker = make_picker(client)
+    item = picker.next()
+    assert item.id == 1
+    assert item.page_count is None
+
+
+def test_blocked_pages_maps_to_503_with_retry_after():
+    picker = make_picker(FakeClient(details={5: UpstreamBlocked(9.0)}))
+    with pytest.raises(HTTPException) as excinfo:
+        picker.pages(5)
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers["Retry-After"] == "9"
+
+
+def test_batch_of_blocked_picks_reraises_the_503():
+    blocked = UpstreamBlocked(3.0)
+    picker = make_picker(FakeClient(draws=[blocked, blocked]))
+    with pytest.raises(HTTPException) as excinfo:
+        picker.batch(2)
+    # Not the generic 502: the last pick's 503, header intact.
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers["Retry-After"] == "3"
+
+
+class _BlockingDrawClient(FakeClient):
+    """Draws pause at a gate, so a test can hold one batch inside
+    its pick while a second batch arrives."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def get_random_english_gallery(self, deadline=None, mode=None):
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return super().get_random_english_gallery(deadline=deadline, mode=mode)
+
+
+def test_batch_cap_rejects_extra_batches_with_a_fast_503():
+    client = _BlockingDrawClient(draws=[1])
+    picker = make_picker(client, settings=Settings(max_concurrent_batches=1))
+    results: list = []
+    errors: list = []
+    thread = threading.Thread(
+        target=_call_in_thread,
+        args=(lambda: picker.batch(1), results, errors),
+    )
+    thread.start()
+    assert client.entered.wait(timeout=5)  # first batch holds the slot
+
+    with pytest.raises(HTTPException) as excinfo:
+        picker.batch(1)
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers["Retry-After"] == "3"
+
+    client.release.set()
+    thread.join(timeout=5)
+    assert errors == []
+    assert [item.id for item in results[0].items] == [1]
+
+
+class _DeadlineRecordingClient(FakeClient):
+    """Records the deadline each draw is handed."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.draw_budgets: list[float] = []
+
+    def get_random_english_gallery(self, deadline=None, mode=None):
+        if deadline is not None:
+            self.draw_budgets.append(deadline - time.monotonic())
+        return super().get_random_english_gallery(deadline=deadline, mode=mode)
+
+
+def test_batch_pick_deadline_is_capped_at_the_pick_budget():
+    # A3: inside a batch a pick's deadline is submit-time + the PICK
+    # budget, not the (much longer) batch budget.
+    client = _DeadlineRecordingClient(draws=[1])
+    picker = make_picker(
+        client,
+        settings=Settings(pick_budget_seconds=0.2, batch_budget_seconds=60.0),
+    )
+    result = picker.batch(1)
+    assert [item.id for item in result.items] == [1]
+    assert len(client.draw_budgets) == 1
+    assert 0 < client.draw_budgets[0] <= 0.25  # ~0.2s, nowhere near 60s
 
 
 class _HangingDetailClient(FakeClient):

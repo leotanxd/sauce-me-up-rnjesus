@@ -34,8 +34,11 @@ USER appuser
 
 # Render (and most hosts) set $PORT; default to 8000 locally. `exec`
 # replaces the shell with uvicorn as PID 1, so SIGTERM reaches the
-# server directly for a graceful shutdown.
-CMD ["sh", "-c", "exec uvicorn sauce_me_up.app:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# server directly for a graceful shutdown. Keep-alive is held for
+# 75s so the host's load balancer never reuses a connection the
+# server just closed (the sporadic refresh-502), and graceful
+# shutdown is capped at 20s, inside the host's ~30s SIGTERM grace.
+CMD ["sh", "-c", "exec uvicorn sauce_me_up.app:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-keep-alive 75 --timeout-graceful-shutdown 20"]
 
 # The slim image has no curl/wget — probe with the interpreter itself.
 # Checks only that the app is up (status == "ok"), never upstream

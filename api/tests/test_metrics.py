@@ -23,7 +23,7 @@ from sauce_me_up.middleware import RequestIdMiddleware
 from sauce_me_up.routes.meta import create_meta_router
 from sauce_me_up.routes.sauce import create_sauce_router
 from sauce_me_up.upstream.client import NhentaiClient
-from sauce_me_up.upstream.errors import ResourceNotFoundError
+from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
 from sauce_me_up.upstream.http_client import JsonHttpClient
 from sauce_me_up.upstream.pools import FeedMode, SearchPool
 
@@ -88,16 +88,17 @@ def test_upstream_calls_counted_by_endpoint_and_status(fake_transport):
     assert counters(metrics)["upstream.calls.cdn.2xx"] == 1
 
 
-def test_429_counts_retries_rate_limit_and_cooldown(fake_transport):
+def test_429_counts_rate_limit_and_cooldown_without_retrying(fake_transport):
     metrics = Metrics()
     http = JsonHttpClient(metrics=metrics)
     fake_transport.push_http(429, {"Retry-After": "5"})
-    fake_transport.push_json({"ok": True})
-    http.get_json("https://nhentai.net/api/v2/galleries/42")
+    # A 429 is never retried per-request (MD §2.1): the first one
+    # sets the cooldown and raises UpstreamBlocked.
+    with pytest.raises(UpstreamBlocked):
+        http.get_json("https://nhentai.net/api/v2/galleries/42")
     c = counters(metrics)
     assert c["upstream.calls.detail.4xx"] == 1
-    assert c["upstream.calls.detail.2xx"] == 1
-    assert c["upstream.retries"] == 1
+    assert c["upstream.retries"] == 0
     assert c["upstream.rate_limited"] == 1
     assert c["upstream.cooldown_activations"] == 1
 
@@ -119,13 +120,16 @@ def test_budget_exhaustion_is_counted(fake_transport):
     # A near-zero refill rate (a None rate would disable the budget
     # entirely) with a burst of 1: one token exists, then it's gone.
     http = JsonHttpClient(metrics=metrics, budget_rate_per_minute=0.001, budget_burst=1)
-    # Spend the single burst token directly, then the next real
-    # call must fail fast on the empty bucket.
+    # Spend the single burst token directly. The bucket is WAITING
+    # now (MD §2.1), so exhaustion surfaces only when a caller's
+    # deadline cannot cover the wait for the next token — at
+    # 0.001/min that wait is ~1000 minutes, so a 5s deadline raises
+    # UpstreamBlocked and the exhaustion is counted.
     http._consume_budget_token()
-    with pytest.raises(RuntimeError, match="budget exhausted"):
-        http.get_json("https://nhentai.net/api/v2/cdn")
+    with pytest.raises(UpstreamBlocked):
+        http.get_json("https://nhentai.net/api/v2/cdn", deadline=time.monotonic() + 5)
     assert counters(metrics)["upstream.budget_exhausted"] == 1
-    assert fake_transport.calls == []  # fail fast: nothing was sent
+    assert fake_transport.calls == []  # refused before anything was sent
 
 
 # --- Picker instrumentation: the scripted session --------------------------
@@ -192,14 +196,16 @@ def test_pick_outcomes_reroll_fallback_and_error():
         },
     )
     picker2 = make_picker(failing, metrics=metrics2)
-    # Both candidates fail transiently; further draws exhaust the
-    # queue (draw failure -> 502 path)... the first transient
-    # candidate is kept as fallback, but the draw-queue exhaustion
-    # raises before the fallback can serve. Pin the re-rolls.
-    with pytest.raises(HTTPException):
-        picker2.next()
+    # A transient detail failure serves the candidate unverified
+    # immediately (MD §1.1): no re-roll, no error — a fallback serve
+    # of the FIRST candidate, and the second draw is never spent.
+    item = picker2.next()
+    assert item.id == 31
+    assert item.page_count is None
     c2 = counters(metrics2)
-    assert c2["picks.rerolled"] == 2
+    assert c2["picks.fallback"] == 1
+    assert c2["picks.rerolled"] == 0
+    assert c2["picks.error"] == 0
 
     metrics3 = Metrics()
     dead = FakeClient(draws=[RuntimeError("upstream down")])
@@ -211,16 +217,21 @@ def test_pick_outcomes_reroll_fallback_and_error():
 
 def test_fallback_serve_is_counted():
     metrics = Metrics()
-    # Eight attempts, every detail transiently failing: the pick
-    # falls back to serving the first candidate unverified.
+    # Every detail transiently fails: the FIRST candidate is served
+    # unverified immediately (MD §1.1) — one draw, one fallback,
+    # no re-rolls at all.
     draws = list(range(41, 49))
     details = {gid: RuntimeError("transient") for gid in draws}
-    picker = make_picker(FakeClient(draws=draws, details=details), metrics=metrics)
-    picker.next()
+    client = FakeClient(draws=draws, details=details)
+    picker = make_picker(client, metrics=metrics)
+    item = picker.next()
+    assert item.id == 41
+    assert item.page_count is None
+    assert client.draw_calls == 1
     c = counters(metrics)
     assert c["picks.fallback"] == 1
     assert c["picks.served"] == 0
-    assert c["picks.rerolled"] == 8
+    assert c["picks.rerolled"] == 0
 
 
 # --- Pool refill instrumentation --------------------------------------------

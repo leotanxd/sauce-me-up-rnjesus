@@ -3,11 +3,12 @@
 import gzip
 import json
 import time
+from email.utils import formatdate
 
 import httpx
 import pytest
 
-from sauce_me_up.upstream.errors import ResourceNotFoundError
+from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
 from sauce_me_up.upstream.http_client import JsonHttpClient
 
 URL = "https://nhentai.net/api/v2/search?query=language:english&page=1"
@@ -39,13 +40,33 @@ def test_auth_statuses_raise_without_retry(client, fake_transport, status):
     assert len(fake_transport.calls) == 1
 
 
-def test_429_retried_and_retry_after_is_the_sleep_floor(client, fake_transport):
+def test_429_raises_blocked_without_retry_and_sets_the_cooldown(client, fake_transport):
+    # A 429 is never retried per-request (REDUCE_502_ERRORS.md §2.1):
+    # the first one sets the shared cooldown and raises UpstreamBlocked.
     fake_transport.push_http(429, {"Retry-After": "7"})
-    fake_transport.push_json({"ok": True})
-    assert client.get_json(URL) == {"ok": True}
-    assert len(fake_transport.calls) == 2
-    # Backoff alone would be 2s + up to 1s jitter; Retry-After wins.
-    assert fake_transport.sleeps == [7.0]
+    with pytest.raises(UpstreamBlocked) as excinfo:
+        client.get_json(URL)
+    assert len(fake_transport.calls) == 1  # exactly ONE upstream call
+    assert fake_transport.sleeps == []  # no retry backoff was slept
+    # The cooldown is the longest of Retry-After (7s), the attempt's
+    # own backoff (<= 3s) and the configured floor — the default
+    # floor is 30s, so the floor is what the caller is told.
+    assert excinfo.value.retry_after == 30.0
+    until = client.cooldown_until()
+    assert until is not None
+    assert time.time() + 25 < until < time.time() + 35
+
+
+def test_retry_after_as_http_date_sets_the_cooldown(client, fake_transport):
+    # The date form of Retry-After parses too: ~90s out is far above
+    # the 30s floor, so only correct date parsing explains the window.
+    fake_transport.push_http(
+        429, {"Retry-After": formatdate(time.time() + 90, usegmt=True)}
+    )
+    with pytest.raises(UpstreamBlocked) as excinfo:
+        client.get_json(URL)
+    assert 80 < excinfo.value.retry_after < 100
+    assert len(fake_transport.calls) == 1
 
 
 def test_500_exhausts_exactly_three_attempts(client, fake_transport):
@@ -119,33 +140,33 @@ class _FakeClock:
 def test_429_storm_sets_a_cooldown_new_calls_fail_fast_in(fake_transport):
     clock = _FakeClock()
     client = JsonHttpClient(clock=clock)
-    for _ in range(3):
-        fake_transport.push_http(429, {"Retry-After": "30"})
-    with pytest.raises(RuntimeError):
+    fake_transport.push_http(429, {"Retry-After": "30"})
+    with pytest.raises(UpstreamBlocked):
         client.get_json(URL)
-    assert len(fake_transport.calls) == 3  # the storm call used its retries
+    # No per-request retry: the storm call spent exactly 1 request.
+    assert len(fake_transport.calls) == 1
     assert client.cooldown_until() is not None
 
-    # Inside the window a new call spends NO request at all.
+    # Inside the window a new call raises blocked spending NO request.
     fake_transport.push_json({"ok": True})
-    with pytest.raises(RuntimeError):
+    with pytest.raises(UpstreamBlocked):
         client.get_json(URL)
-    assert len(fake_transport.calls) == 3
+    assert len(fake_transport.calls) == 1
 
     # After the window (Retry-After was 30s) calls flow again.
     clock.advance(31)
     assert client.cooldown_until() is None
     assert client.get_json(URL) == {"ok": True}
-    assert len(fake_transport.calls) == 4
+    assert len(fake_transport.calls) == 2
 
 
 def test_cooldown_uses_the_configured_floor_without_retry_after(fake_transport):
     clock = _FakeClock()
     client = JsonHttpClient(clock=clock, cooldown_default_seconds=42.0)
-    for _ in range(3):
-        fake_transport.push_http(429)  # no Retry-After header at all
-    with pytest.raises(RuntimeError):
+    fake_transport.push_http(429)  # no Retry-After header at all
+    with pytest.raises(UpstreamBlocked):
         client.get_json(URL)
+    assert len(fake_transport.calls) == 1  # one 429 is all it takes
     until = client.cooldown_until()
     assert until is not None
     # Floor is 42s: still cooling at +20s of clock time...
@@ -161,14 +182,15 @@ def test_403_sets_the_long_forbidden_cooldown(fake_transport):
     clock = _FakeClock()
     client = JsonHttpClient(clock=clock, forbidden_cooldown_seconds=300.0)
     fake_transport.push_http(403)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(UpstreamBlocked) as excinfo:
         client.get_json(URL)
+    assert excinfo.value.retry_after == 300.0
     until = client.cooldown_until()
     assert until is not None
     assert time.time() + 250 < until < time.time() + 310
 
     fake_transport.push_json({"ok": True})
-    with pytest.raises(RuntimeError):
+    with pytest.raises(UpstreamBlocked):
         client.get_json(URL)  # fail fast, no request spent
     assert len(fake_transport.calls) == 1
 
@@ -188,33 +210,62 @@ def test_500_storm_does_not_set_a_cooldown(client, fake_transport):
     assert client.get_json(URL) == {"ok": True}
 
 
-def test_budget_bounds_requests_and_refills_over_time(fake_transport):
+def _advancing_sleep(clock, fake_transport, monkeypatch):
+    """Patch time.sleep so simulated time passes while code sleeps.
+
+    The waiting token bucket refills from the client's (fake) clock;
+    with the fixture's record-only sleep that clock would never
+    advance and the bucket would wait forever. In production the
+    clock is real time, which sleeping genuinely advances — this
+    wrapper restores that correspondence.
+    """
+
+    def sleep(seconds):
+        clock.advance(seconds)
+        fake_transport.sleeps.append(seconds)
+
+    monkeypatch.setattr("time.sleep", sleep)
+
+
+def test_budget_waits_for_a_token_and_refills_over_time(fake_transport, monkeypatch):
     clock = _FakeClock()
     client = JsonHttpClient(clock=clock, budget_rate_per_minute=60.0, budget_burst=2)
+    _advancing_sleep(clock, fake_transport, monkeypatch)
     for n in (1, 2, 3):
         fake_transport.push_json({"n": n})
     assert client.get_json(URL) == {"n": 1}
     assert client.get_json(URL) == {"n": 2}
-    with pytest.raises(RuntimeError):
-        client.get_json(URL)  # burst spent: fail fast
-    assert len(fake_transport.calls) == 2  # refused before any request
-
-    clock.advance(1.0)  # 60/min refills exactly one token per second
+    # Burst spent: the third call WAITS for the next token (60/min
+    # refills exactly one per second) instead of failing fast.
     assert client.get_json(URL) == {"n": 3}
     assert len(fake_transport.calls) == 3
+    assert fake_transport.sleeps == [1.0]  # the single budget wait
+    # A caller whose deadline cannot cover the wait is refused up
+    # front as UpstreamBlocked, spending no request at all.
+    with pytest.raises(UpstreamBlocked):
+        client.get_json(URL, deadline=time.monotonic() + 0.5)
+    assert len(fake_transport.calls) == 3
+
+    clock.advance(1.0)  # one more token refills
+    fake_transport.push_json({"n": 4})
+    assert client.get_json(URL) == {"n": 4}
+    assert len(fake_transport.calls) == 4
 
 
-def test_budget_counts_retries_as_requests(fake_transport):
+def test_budget_counts_retries_as_requests(fake_transport, monkeypatch):
     clock = _FakeClock()
-    client = JsonHttpClient(clock=clock, budget_rate_per_minute=60.0, budget_burst=2)
+    client = JsonHttpClient(clock=clock, budget_rate_per_minute=6.0, budget_burst=2)
+    _advancing_sleep(clock, fake_transport, monkeypatch)
     fake_transport.push_http(500)
     fake_transport.push_http(500)
     fake_transport.push_json({"ok": True})
-    # Two attempts spend the whole burst; the third attempt of the
-    # SAME call is refused by the budget, not by the upstream.
-    with pytest.raises(RuntimeError):
-        client.get_json(URL)
-    assert len(fake_transport.calls) == 2
+    # Attempts 1-2 spend the whole burst (the slow 6/min refill
+    # during the backoff sleeps returns well under one token), so
+    # attempt 3 must WAIT on the bucket before it can fire — proof
+    # that retries spend tokens like any other request.
+    assert client.get_json(URL) == {"ok": True}
+    assert len(fake_transport.calls) == 3
+    assert len(fake_transport.sleeps) > 2  # two backoffs + budget wait(s)
 
 
 def test_budget_can_be_disabled_with_no_rate(fake_transport):

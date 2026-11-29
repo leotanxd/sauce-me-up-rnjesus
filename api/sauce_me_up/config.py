@@ -2,7 +2,7 @@
 
 Defaults preserve the values the code has always run with. Budgets
 are wall-clock caps so a request can never hang for minutes through
-the retry/re-roll chain: one pick gets ~20s, a whole batch ~45s.
+the retry/re-roll chain: one pick gets ~20s, a whole batch ~25s.
 """
 
 from dataclasses import dataclass
@@ -19,38 +19,47 @@ class Settings:
     # it; the durable cross-refresh memory is the client's persisted
     # seen list (web/src/lib/seenSauce.ts).
     recent_max: int = 1000
-    # Wall-clock budgets (seconds).
+    # Wall-clock budgets (seconds). The batch budget is 25s so a
+    # batch is never still running when the host's ~30s
+    # SIGTERM->SIGKILL grace expires during a deploy
+    # (plan-502-reduction A2); inside a batch each pick is ALSO
+    # capped at pick_budget_seconds (A3).
     pick_budget_seconds: float = 20.0
-    batch_budget_seconds: float = 45.0
+    batch_budget_seconds: float = 25.0
     # Concurrent picks per batch. Details are the hot upstream path
     # (~20/min/IP anonymous): at most this many detail calls are in
     # flight per batch, so a 10-batch drains in ~3 waves — inside
     # both the rate limit and the batch budget.
     batch_concurrency: int = 4
+    # Max /batch requests processed at once, across all modes
+    # (REDUCE_502_ERRORS.md §1.4); extra callers get a fast 503 with
+    # Retry-After instead of queueing behind slow upstream calls.
+    max_concurrent_batches: int = 3
     # Short-lived gallery-detail cache: /next fetches a detail, and
     # /pages for the same gallery usually follows seconds later.
     detail_ttl_seconds: float = 300.0
     detail_cache_max: int = 128
-    # Shared upstream cooldown (Package 2): after a 429, new upstream
-    # calls fail fast for at least this long — the actual window is
-    # the longest of this floor, the response's Retry-After, and the
-    # client's own backoff, all observed signals (no quota figure is
-    # assumed anywhere). A 403 earns the much longer forbidden
-    # cooldown: a refusal is a closed door, not a passing storm.
-    upstream_cooldown_default_seconds: float = 5.0
-    upstream_forbidden_cooldown_seconds: float = 300.0
-    # Global upstream request budget (Package 2): a token bucket in
-    # the HTTP client bounds total upstream requests (one token per
-    # attempt) no matter how many visitors arrive. Deliberately
-    # generous starting values — they bound storms, not normal use;
-    # tighten with Package 4's metrics, not with folklore.
-    global_budget_rate_per_minute: float = 120.0
-    global_budget_burst: int = 40
-    # Search-pool low-water mark (Package 3): when a draw leaves a
-    # mode's pool below this many galleries, a background thread
-    # refills it, so draws rarely wait on a synchronous refill. 0
-    # disables background refills.
-    pool_low_water_mark: int = 5
+    # Shared upstream cooldown (Package 2; numbers per
+    # REDUCE_502_ERRORS.md §2.1 as Leo ruled 2026-11-28): after a
+    # 429, new upstream calls fail fast as UpstreamBlocked for at
+    # least this long — the actual window is the longest of this
+    # floor, the response's Retry-After, and the client's own
+    # backoff, capped at 300s. A 403 earns the forbidden cooldown.
+    upstream_cooldown_default_seconds: float = 30.0
+    upstream_forbidden_cooldown_seconds: float = 60.0
+    # Global upstream request budget (Package 2; §2.1 numbers per
+    # the same ruling): a waiting token bucket in the HTTP client
+    # bounds total upstream requests (one token per attempt) no
+    # matter how many visitors arrive — callers wait for the next
+    # token unless waiting would overrun their deadline.
+    global_budget_rate_per_minute: float = 15.0
+    global_budget_burst: int = 5
+    # Search-pool low-water mark (Package 3; raised 5 -> 10 as
+    # cooldown headroom insurance, plan-502-reduction A5): when a
+    # draw leaves a mode's pool below this many galleries, a
+    # background thread refills it, so draws rarely wait on a
+    # synchronous refill. 0 disables background refills.
+    pool_low_water_mark: int = 10
     # CDN config refresh (Package 3): the /api/v2/cdn server lists
     # are refetched after this long instead of being cached forever;
     # a failed refresh serves the stale config.

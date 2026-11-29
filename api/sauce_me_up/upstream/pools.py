@@ -42,7 +42,8 @@ SEARCH_URL = "https://nhentai.net/api/v2/search"
 # the same value as pool_low_water_mark and the composition root
 # passes it in; this default keeps direct construction — CLI,
 # tests — on the same behaviour). 0 disables background refills.
-DEFAULT_LOW_WATER_MARK = 5
+# Raised 5 -> 10 alongside Settings (cooldown headroom, A5).
+DEFAULT_LOW_WATER_MARK = 10
 
 
 class FeedMode(StrEnum):
