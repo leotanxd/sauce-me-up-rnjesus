@@ -1,9 +1,9 @@
 /** Frontend tunables — the one home for values that mirror backend settings. */
 
 /** Sauces per fetch. The backend's /api/sauce/batch default
- * (api/sauce_me_up/routes/sauce.py, Query(default=3)) mirrors this value —
+ * (api/sauce_me_up/routes/sauce.py, Query(default=5)) mirrors this value —
  * the two are the same setting in two languages; keep them in step. */
-export const BATCH_SIZE = 3
+export const BATCH_SIZE = 5
 
 /** Per-fetch abort timeout (ms) for every request after the first.
  * The timeout stack is ordered so a normal request always resolves —

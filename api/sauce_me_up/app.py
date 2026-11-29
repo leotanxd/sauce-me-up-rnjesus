@@ -25,7 +25,7 @@ Endpoints:
     GET /api/health          -> {"status": "ok"}
     GET /api/metrics         -> in-process counters (Package 4)
     GET /api/sauce/next      -> one random gallery, FIRST page image only
-    GET /api/sauce/batch?n=3 -> n x /next (for pre-loading the feed)
+    GET /api/sauce/batch?n=5 -> n x /next (for pre-loading the feed)
     Both accept ?mode=popular to draw from the API's popular-week sort
     (currently very popular) instead of the default whole-catalogue
     random feed (?mode=random).

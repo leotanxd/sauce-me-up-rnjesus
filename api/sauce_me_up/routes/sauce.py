@@ -31,7 +31,7 @@ def create_sauce_router(picker: SaucePicker) -> APIRouter:
 
     @router.get("/api/sauce/batch", response_model=BatchOut)
     def sauce_batch(
-        n: int = Query(default=3, ge=1, le=10),
+        n: int = Query(default=5, ge=1, le=10),
         mode: FeedMode = Query(default=FeedMode.RANDOM),
     ) -> BatchOut:
         return picker.batch(n, mode=mode)

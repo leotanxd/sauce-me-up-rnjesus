@@ -152,7 +152,7 @@ describe("SauceFeed mode-switch fade", () => {
       await act(async () => {
         vi.advanceTimersByTime(170)
       })
-      expect(mockBatch).toHaveBeenCalledWith(3, "popular")
+      expect(mockBatch).toHaveBeenCalledWith(5, "popular")
     } finally {
       vi.useRealTimers()
     }

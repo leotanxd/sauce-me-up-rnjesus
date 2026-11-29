@@ -63,27 +63,27 @@ describe("useSauceFeed", () => {
   })
 
   it("retries when a batch is all already-seen, without duplicating", async () => {
-    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
 
     // Top-up: first attempt returns only seen IDs, the retry is
     // fresh. The standing mock answers the loop's remaining
     // fill attempts with already-seen IDs.
     mockBatch
-      .mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-      .mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
-      .mockResolvedValueOnce([sauce(4), sauce(5)])
+      .mockResolvedValue([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
+      .mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
+      .mockResolvedValueOnce([sauce(6), sauce(7)])
     act(() => {
       IntersectionObserverStub.latest().trigger([
         { isIntersecting: true, intersectionRatio: 1 },
       ])
     })
 
-    await waitFor(() => expect(hook.items).toHaveLength(5))
-    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5])
+    await waitFor(() => expect(hook.items).toHaveLength(7))
+    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6, 7])
     // 1 initial + 5 top-up attempts: the loop now keeps fetching
-    // while the batch is unfilled (2 of 3 after attempt 2), up to
+    // while the batch is unfilled (2 of 5 after attempt 2), up to
     // the 5-attempt cap — the standing mock answers the rest with
     // already-seen IDs, so the count is exact.
     expect(mockBatch).toHaveBeenCalledTimes(6)
@@ -276,49 +276,55 @@ describe("useSauceFeed keyboard load-more", () => {
     fireEvent.keyDown(document.body, { key: "ArrowDown" })
 
   it("fetches another batch when ↓ navigation reaches the last loaded card", async () => {
-    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
     expect(mockBatch).toHaveBeenCalledTimes(1)
 
     stubKeyboardScrolling()
-    mockBatch.mockResolvedValueOnce([sauce(4), sauce(5), sauce(6)])
+    mockBatch.mockResolvedValueOnce([sauce(6), sauce(7), sauce(8), sauce(9), sauce(10)])
 
     pressDown()
     expect(hook.activeIndex).toBe(1)
     pressDown()
     expect(hook.activeIndex).toBe(2)
+    pressDown()
+    expect(hook.activeIndex).toBe(3)
+    pressDown()
+    expect(hook.activeIndex).toBe(4)
 
-    await waitFor(() => expect(hook.items).toHaveLength(6))
-    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6])
+    await waitFor(() => expect(hook.items).toHaveLength(10))
+    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     expect(mockBatch).toHaveBeenCalledTimes(2)
     expect(hook.error).toBeNull()
   })
 
   it("starts the top-up at the second-to-last card, before reaching the last", async () => {
-    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
     expect(mockBatch).toHaveBeenCalledTimes(1)
 
     stubKeyboardScrolling()
-    mockBatch.mockResolvedValueOnce([sauce(4), sauce(5), sauce(6)])
+    mockBatch.mockResolvedValueOnce([sauce(6), sauce(7), sauce(8), sauce(9), sauce(10)])
 
-    // One ↓: the second-to-last card. The top-up must already be
+    // Three ↓: the second-to-last card. The top-up must already be
     // under way — the user has not reached the last card yet.
     pressDown()
-    expect(hook.activeIndex).toBe(1)
+    pressDown()
+    pressDown()
+    expect(hook.activeIndex).toBe(3)
 
-    await waitFor(() => expect(hook.items).toHaveLength(6))
-    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6])
+    await waitFor(() => expect(hook.items).toHaveLength(10))
+    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     expect(mockBatch).toHaveBeenCalledTimes(2)
     expect(hook.error).toBeNull()
   })
 
   it("does not duplicate the fetch while an end-of-feed top-up is in flight", async () => {
-    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
 
     stubKeyboardScrolling()
     const topUp = deferred<Sauce[]>()
@@ -326,7 +332,9 @@ describe("useSauceFeed keyboard load-more", () => {
 
     pressDown()
     pressDown()
-    expect(hook.activeIndex).toBe(2)
+    pressDown()
+    pressDown()
+    expect(hook.activeIndex).toBe(4)
     await waitFor(() => expect(mockBatch).toHaveBeenCalledTimes(2))
     expect(hook.loadingMore).toBe(true)
 
@@ -342,28 +350,30 @@ describe("useSauceFeed keyboard load-more", () => {
     expect(mockBatch).toHaveBeenCalledTimes(2)
 
     await act(async () => {
-      topUp.resolve([sauce(4), sauce(5), sauce(6)])
+      topUp.resolve([sauce(6), sauce(7), sauce(8), sauce(9), sauce(10)])
     })
-    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6])
+    expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     expect(mockBatch).toHaveBeenCalledTimes(2)
   })
 
   it("does not spin when a top-up returns only already-seen sauces", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
     expect(mockBatch).toHaveBeenCalledTimes(1)
 
     stubKeyboardScrolling()
     pressDown()
     pressDown()
-    expect(hook.activeIndex).toBe(2)
+    pressDown()
+    pressDown()
+    expect(hook.activeIndex).toBe(4)
 
     // loadMore retries internally (5 attempts), appends nothing,
     // and settles: 1 initial + 5 attempts, then no more calls.
     await waitFor(() => expect(mockBatch).toHaveBeenCalledTimes(6))
     await waitFor(() => expect(hook.loadingMore).toBe(false))
-    expect(hook.items).toHaveLength(3)
+    expect(hook.items).toHaveLength(5)
 
     // Further ↓ presses change neither activeIndex nor items.length,
     // so the top-up does not re-fire.
@@ -371,16 +381,18 @@ describe("useSauceFeed keyboard load-more", () => {
     pressDown()
     await act(async () => {})
     expect(mockBatch).toHaveBeenCalledTimes(6)
-    expect(hook.items).toHaveLength(3)
+    expect(hook.items).toHaveLength(5)
   })
 
   it("keeps the error/retry path when an end-of-feed top-up fails", async () => {
-    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3)])
+    mockBatch.mockResolvedValueOnce([sauce(1), sauce(2), sauce(3), sauce(4), sauce(5)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
+    await waitFor(() => expect(hook.items).toHaveLength(5))
 
     stubKeyboardScrolling()
     mockBatch.mockRejectedValueOnce(new Error("backend down"))
+    pressDown()
+    pressDown()
     pressDown()
     pressDown()
 
@@ -394,9 +406,9 @@ describe("useSauceFeed keyboard load-more", () => {
     expect(mockBatch).toHaveBeenCalledTimes(2)
 
     // The existing retry path still recovers.
-    mockBatch.mockResolvedValueOnce([sauce(4), sauce(5), sauce(6)])
+    mockBatch.mockResolvedValueOnce([sauce(6), sauce(7), sauce(8), sauce(9), sauce(10)])
     act(() => hook.retry())
-    await waitFor(() => expect(hook.items).toHaveLength(6))
+    await waitFor(() => expect(hook.items).toHaveLength(10))
     expect(hook.error).toBeNull()
   })
 })
@@ -412,10 +424,10 @@ describe("useSauceFeed persisted seen list", () => {
     seedStorage({ random: [1], popular: [] })
     mockBatch
       .mockResolvedValueOnce([sauce(1), sauce(2)])
-      .mockResolvedValueOnce([sauce(3), sauce(4)])
+      .mockResolvedValueOnce([sauce(3), sauce(4), sauce(5), sauce(6)])
     render(<Harness />)
-    await waitFor(() => expect(hook.items).toHaveLength(3))
-    expect(hook.items.map((s) => s.id)).toEqual([2, 3, 4])
+    await waitFor(() => expect(hook.items).toHaveLength(5))
+    expect(hook.items.map((s) => s.id)).toEqual([2, 3, 4, 5, 6])
     expect(mockBatch).toHaveBeenCalledTimes(2)
   })
 
@@ -432,28 +444,28 @@ describe("useSauceFeed persisted seen list", () => {
 
   it("keeps the modes' seen lists independent across switches", async () => {
     seedStorage({ random: [], popular: [10] })
-    mockBatch.mockResolvedValue([sauce(10), sauce(11), sauce(12)])
+    mockBatch.mockResolvedValue([sauce(10), sauce(11), sauce(12), sauce(13), sauce(14)])
     render(<Harness />)
     // Random does NOT filter an ID seen only under Popular.
-    await waitFor(() => expect(hook.items).toHaveLength(3))
-    expect(hook.items.map((s) => s.id)).toEqual([10, 11, 12])
+    await waitFor(() => expect(hook.items).toHaveLength(5))
+    expect(hook.items.map((s) => s.id)).toEqual([10, 11, 12, 13, 14])
 
     // Popular DOES filter its own persisted ID, topping up to fill.
     mockBatch
-      .mockResolvedValueOnce([sauce(10), sauce(13)])
-      .mockResolvedValueOnce([sauce(14), sauce(15)])
+      .mockResolvedValueOnce([sauce(10), sauce(15)])
+      .mockResolvedValueOnce([sauce(16), sauce(17), sauce(18), sauce(19)])
     act(() => hook.switchMode(true))
-    await waitFor(() => expect(hook.items).toHaveLength(3))
-    expect(hook.items.map((s) => s.id)).toEqual([13, 14, 15])
+    await waitFor(() => expect(hook.items).toHaveLength(5))
+    expect(hook.items.map((s) => s.id)).toEqual([15, 16, 17, 18, 19])
 
     // Back to Random: its list survived the round trip — 10 was
     // served there this session, so it is filtered and topped up.
     mockBatch
-      .mockResolvedValueOnce([sauce(10), sauce(16)])
-      .mockResolvedValueOnce([sauce(17), sauce(18)])
+      .mockResolvedValueOnce([sauce(10), sauce(20)])
+      .mockResolvedValueOnce([sauce(21), sauce(22), sauce(23), sauce(24)])
     act(() => hook.switchMode(false))
-    await waitFor(() => expect(hook.items).toHaveLength(3))
-    expect(hook.items.map((s) => s.id)).toEqual([16, 17, 18])
+    await waitFor(() => expect(hook.items).toHaveLength(5))
+    expect(hook.items.map((s) => s.id)).toEqual([20, 21, 22, 23, 24])
   })
 
   it("still surfaces the exhausted state when every attempt is persisted-seen", async () => {
