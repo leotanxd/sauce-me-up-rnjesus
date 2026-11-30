@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { fetchSaucePages } from "./api"
+import { ApiError, fetchSaucePages } from "./api"
 import {
   COLD_START_TIMEOUT_MS,
   FETCH_TIMEOUT_MS,
@@ -317,6 +317,62 @@ describe("api fetch retries", () => {
     await vi.advanceTimersByTimeAsync(RETRY_TOTAL_BUDGET_MS)
     await rejection
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("ApiError retryAfterSeconds", () => {
+  it("carries the final 503 response's Retry-After, in seconds", async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn(async () => responseWith(503, "30"))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const promise = fetchSaucePages(7)
+    const rejection = expect(promise).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+      retryAfterSeconds: 30,
+    })
+    // Two internal retries, each honouring the 30s header, then
+    // the final response becomes the ApiError the caller sees.
+    await vi.advanceTimersByTimeAsync(61_000)
+    await rejection
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it("clamps an excessive Retry-After to the 60s maximum", async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn(async () => responseWith(503, "99999"))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const promise = fetchSaucePages(7)
+    const rejection = expect(promise).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+      retryAfterSeconds: 60,
+    })
+    await vi.advanceTimersByTimeAsync(120_001)
+    await rejection
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it("is undefined when the final response carried no usable header", async () => {
+    vi.useFakeTimers()
+    // Headerless mock (as the older tests use): nothing to parse.
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 502,
+      json: async () => ({}),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const promise = fetchSaucePages(7)
+    const captured = promise.catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(1000 + 3000)
+    const error = await captured
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(502)
+    expect((error as ApiError).retryAfterSeconds).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 })
 

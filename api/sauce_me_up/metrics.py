@@ -1,8 +1,8 @@
 """In-process metrics registry (Package 4): plain counters + locks.
 
 Deliberately boring: a fixed, low-cardinality set of counters and
-one batch-duration summary, kept in dicts behind a lock and served
-as JSON by /api/metrics. No per-gallery labels (cardinality AND
+two duration summaries (batch + single pick), kept in dicts behind
+a lock and served as JSON by /api/metrics. No per-gallery labels (cardinality AND
 privacy), no new dependency, no external service — the numbers live
 and die with the process, which matches the single-instance
 deployment (see DEPLOY.md's scale-out note). Their job is tuning:
@@ -33,8 +33,9 @@ POOL_MODES = ("random", "popular")
 # label the fallback metric ever takes, so cardinality stays at 4.
 FALLBACK_CLASSES = ("blocked", "deadline", "transport", "http_5xx")
 
-# Batch-duration bucket bounds (seconds). A batch's wall time lands
-# in exactly one bucket: the first bound it fits, else "over".
+# Duration bucket bounds (seconds), shared by the batch and pick
+# summaries. A duration lands in exactly one bucket: the first
+# bound it fits, else "over".
 BATCH_DURATION_BOUNDS = (1.0, 5.0, 10.0, 20.0, 45.0)
 
 
@@ -42,6 +43,37 @@ def _bucket_keys() -> list[str]:
     keys = [f"le_{int(bound)}s" for bound in BATCH_DURATION_BOUNDS]
     keys.append("over")
     return keys
+
+
+def _new_duration_summary() -> dict:
+    """One zeroed duration summary's mutable state."""
+    return {
+        "count": 0,
+        "sum": 0.0,
+        "max": 0.0,
+        "buckets": {key: 0 for key in _bucket_keys()},
+    }
+
+
+def _record_duration(state: dict, seconds: float) -> None:
+    state["count"] += 1
+    state["sum"] += seconds
+    state["max"] = max(state["max"], seconds)
+    for bound, key in zip(BATCH_DURATION_BOUNDS, _bucket_keys(), strict=False):
+        if seconds <= bound:
+            state["buckets"][key] += 1
+            break
+    else:
+        state["buckets"]["over"] += 1
+
+
+def _duration_snapshot(state: dict) -> dict:
+    return {
+        "count": state["count"],
+        "sum": round(state["sum"], 6),
+        "max": round(state["max"], 6),
+        "buckets": dict(state["buckets"]),
+    }
 
 
 def _initial_counters() -> dict[str, int]:
@@ -69,21 +101,24 @@ def _initial_counters() -> dict[str, int]:
     for failure_class in FALLBACK_CLASSES:
         counters[f"picks.fallback.{failure_class}"] = 0
     counters["picks.error"] = 0
+    # Single-pick admission (prefetch plan): /next calls admitted
+    # vs shed by the pick cap in SaucePicker.next_single. Batch
+    # picks are NOT admissions — they never pass that gate.
+    counters["picks.admission.accepted"] = 0
+    counters["picks.admission.rejected"] = 0
     return counters
 
 
 class Metrics:
-    """Thread-safe counters + batch-duration summary."""
+    """Thread-safe counters + batch/pick duration summaries."""
 
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._started_at = clock()
         self._lock = threading.Lock()
         self._counters = _initial_counters()
-        self._batch_count = 0
-        self._batch_sum = 0.0
-        self._batch_max = 0.0
-        self._batch_buckets = {key: 0 for key in _bucket_keys()}
+        self._batch_duration = _new_duration_summary()
+        self._pick_duration = _new_duration_summary()
 
     def _incr(self, name: str, amount: int = 1) -> None:
         with self._lock:
@@ -149,32 +184,33 @@ class Metrics:
     def pick_error(self) -> None:
         self._incr("picks.error")
 
-    # -- Batch duration -------------------------------------------------
+    def pick_admission_accepted(self) -> None:
+        """A /next call admitted by the pick cap (next_single)."""
+        self._incr("picks.admission.accepted")
+
+    def pick_admission_rejected(self) -> None:
+        """A /next call shed by the pick cap with a fast 503."""
+        self._incr("picks.admission.rejected")
+
+    # -- Durations --------------------------------------------------------
 
     def observe_batch_duration(self, seconds: float) -> None:
         with self._lock:
-            self._batch_count += 1
-            self._batch_sum += seconds
-            self._batch_max = max(self._batch_max, seconds)
-            for bound, key in zip(BATCH_DURATION_BOUNDS, _bucket_keys(), strict=False):
-                if seconds <= bound:
-                    self._batch_buckets[key] += 1
-                    break
-            else:
-                self._batch_buckets["over"] += 1
+            _record_duration(self._batch_duration, seconds)
+
+    def observe_pick_duration(self, seconds: float) -> None:
+        """One admitted single pick's wall time (next_single)."""
+        with self._lock:
+            _record_duration(self._pick_duration, seconds)
 
     # -- Snapshot ---------------------------------------------------------
 
     def snapshot(self) -> dict:
-        """The /api/metrics body: counters + batch-duration summary."""
+        """The /api/metrics body: counters + duration summaries."""
         with self._lock:
             return {
                 "uptimeSeconds": round(self._clock() - self._started_at, 3),
                 "counters": dict(self._counters),
-                "batchDurationSeconds": {
-                    "count": self._batch_count,
-                    "sum": round(self._batch_sum, 6),
-                    "max": round(self._batch_max, 6),
-                    "buckets": dict(self._batch_buckets),
-                },
+                "batchDurationSeconds": _duration_snapshot(self._batch_duration),
+                "pickDurationSeconds": _duration_snapshot(self._pick_duration),
             }

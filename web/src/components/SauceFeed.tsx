@@ -7,11 +7,13 @@ import { useSauceFeed } from "../hooks/useSauceFeed"
 import { useUiZoom } from "../hooks/useUiZoom"
 
 /**
- * The scroll-snap sauce feed. All state and behaviour (loading,
- * dedupe, mode switching, infinite scroll, keyboard nav, dim mode)
+ * The scroll-snap sauce feed. All state and behaviour (one-ahead
+ * prefetching, dedupe, mode switching, keyboard nav, dim mode)
  * lives in useSauceFeed; this component is layout, plus the two
  * presentation concerns that belong to it: the screen-reader
- * announcements and the mode-switch fade.
+ * announcements and the mode-switch fade. A prefetch in flight —
+ * or a 503 wait — shows as an inline placeholder card in the next
+ * scroll slot, never as an overlay over the card being read.
  */
 export default function SauceFeed() {
   const {
@@ -25,10 +27,10 @@ export default function SauceFeed() {
     switchMode,
     error,
     loadingMore,
+    waitSeconds,
     retry,
     activeIndex,
     onFeedScroll,
-    sentinelRef,
     feedRef,
   } = useSauceFeed()
 
@@ -54,6 +56,13 @@ export default function SauceFeed() {
   useEffect(() => {
     if (error) setAnnouncement(error)
   }, [error])
+  // A 503 wait announces ONCE, when it starts — ordinary prefetch
+  // starts/stops are never announced (every card would chatter).
+  useEffect(() => {
+    if (waitSeconds !== null) {
+      setAnnouncement("Source is busy. Retrying shortly.")
+    }
+  }, [waitSeconds])
   const liveRegion = (
     <div className="sr-only" aria-live="polite" aria-atomic="true">
       {announcement}
@@ -148,15 +157,7 @@ export default function SauceFeed() {
         <ModeToggle popular={popular} onSwitch={handleSwitch} />
       </div>
 
-      {/* waiting animation while the next batch is being generated,
-          centered on the page */}
-      {loadingMore && (
-        <div className="fixed inset-0 z-20 flex items-center justify-center pointer-events-none">
-          <LoadingGirl small label="Generating more sauce…" />
-        </div>
-      )}
-
-      {/* top-up failure notice — without this, a failed load mid-feed
+      {/* prefetch failure notice — without this, a failed load mid-feed
           was invisible (the error only rendered on the empty screen).
           Deliberately NOT dimmed away: it is a transient, actionable
           alert, not viewing chrome. */}
@@ -203,9 +204,26 @@ export default function SauceFeed() {
             />
           ),
         )}
-        {/* sentinel rendered after the list: the observer fires as the
-            last cards come into view, which triggers the next top-up */}
-        <div ref={sentinelRef} className="h-px" aria-hidden />
+        {/* The next slot while a prefetch is in flight (or a 503
+            wait is running): an inline placeholder with the same
+            .sauce-card snap geometry as a real card, so when the
+            sauce lands and takes this slot there is no scroll
+            jump — and the card being read is never covered. The
+            waiting label is static text set when the wait starts
+            (no ticking countdown); LoadingGirl's role="status"
+            announces it without extra wiring. */}
+        {(loadingMore || waitSeconds !== null) && (
+          <div className="sauce-card flex items-center justify-center">
+            <LoadingGirl
+              small
+              label={
+                waitSeconds !== null
+                  ? `Source is busy — retrying in ~${waitSeconds}s`
+                  : "Loading next sauce…"
+              }
+            />
+          </div>
+        )}
       </main>
     </div>
   )

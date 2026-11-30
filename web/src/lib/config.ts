@@ -5,6 +5,16 @@
  * the two are the same setting in two languages; keep them in step. */
 export const BATCH_SIZE = 5
 
+/** Attempts per one-ahead prefetch cycle (useSauceFeed): how many
+ * /next singles a cycle may spend while every result comes back
+ * already-seen before it declares the feed exhausted. Each attempt
+ * costs one detail call against the shared upstream budget, and
+ * the server's own no-repeat window already makes a collision
+ * uncommon — three in a row is a strong exhaustion signal. (Not
+ * BATCH_SIZE: that counts sauces per /batch call, this counts
+ * singles per cycle — different meanings, different values.) */
+export const PREFETCH_ATTEMPTS = 3
+
 /** Per-fetch abort timeout (ms) for every request after the first.
  * The timeout stack is ordered so a normal request always resolves —
  * or returns its own error — before the client gives up on it:

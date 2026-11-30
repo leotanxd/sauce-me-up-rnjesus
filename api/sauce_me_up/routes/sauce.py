@@ -26,8 +26,10 @@ def create_sauce_router(picker: SaucePicker) -> APIRouter:
     def sauce_next(mode: FeedMode = Query(default=FeedMode.RANDOM)) -> SauceOut:
         # ?mode=popular draws from the API's popular-week sort
         # (currently very popular); the default ?mode=random is the
-        # whole-catalogue random feed.
-        return picker.next(mode=mode)
+        # whole-catalogue random feed. next_single is the capped
+        # route entry (pick admission control); picker.next itself
+        # stays uncapped for the batch path.
+        return picker.next_single(mode=mode)
 
     @router.get("/api/sauce/batch", response_model=BatchOut)
     def sauce_batch(

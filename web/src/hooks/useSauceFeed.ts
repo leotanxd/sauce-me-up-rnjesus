@@ -1,106 +1,191 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { FeedMode, Sauce } from "../types"
-import { BATCH_SIZE } from "../lib/config"
-import { fetchNextSauce, fetchSauceBatch } from "../lib/api"
+import { PREFETCH_ATTEMPTS } from "../lib/config"
+import { ApiError, fetchNextSauce } from "../lib/api"
 import { shouldIgnoreArrowKeys } from "../lib/keyboard"
 import { loadSeen, saveSeen, type SeenLists } from "../lib/seenSauce"
-import { useIntersectionObserver } from "./useIntersectionObserver"
 
 /**
- * The feed state machine: batch loading with per-session dedupe,
- * Random | Popular mode switching, infinite scroll, and ↑/↓ keyboard
- * navigation. SauceFeed.tsx is left as pure layout over this state.
+ * The feed state machine: one-ahead prefetching over /next singles,
+ * Random | Popular mode switching, and ↑/↓ keyboard navigation.
+ * SauceFeed.tsx is left as pure layout over this state.
+ *
+ * The buffer rule is the whole machine: the feed keeps at most ONE
+ * unused card ahead of the active one, plus at most one fetch in
+ * flight. Whenever that invariant is broken — on mount, on an
+ * append, on the active index moving — one fetch cycle runs: it
+ * fetches ONE sauce (retrying already-seen results within the
+ * cycle, up to PREFETCH_ATTEMPTS), appends it the moment it lands,
+ * and persists it as seen at the same moment, so a later failure
+ * can never take an appended card back. A cycle ends in exactly
+ * one of: an append (the rule re-fires if the buffer is still
+ * short), exhaustion (every attempt already-seen), a failure, or
+ * a 503 wait (the server's Retry-After becomes a timed auto-retry
+ * instead of an error). The last three are terminal states: no
+ * further cycle starts until retry() or a mode switch clears them.
  *
  * The seen set is backed by the persisted per-mode lists in
  * lib/seenSauce (localStorage): a refresh — or a server restart,
  * which wipes the server's own no-repeat window — no longer makes
  * already-served sauces count as new again.
  *
- * Mode switches are guarded by a generation counter: a load that was
- * in flight when the mode changed discards its results instead of
- * mixing the two modes' sauces into one feed.
+ * Mode switches are guarded by a generation counter AND an abort:
+ * a cycle in flight when the mode changes is cancelled through
+ * its AbortController, and even a late resolution is discarded by
+ * the generation check instead of mixing the two modes' sauces
+ * into one feed. A client abort does not cancel the server-side
+ * pick — it completes and its reservation stands in the server's
+ * no-repeat window; only the client-side result is dropped.
  */
+
+type TerminalState = "exhausted" | "failed" | "waiting" | null
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "AbortError"
+  )
+}
+
 export function useSauceFeed() {
   const [items, setItems] = useState<Sauce[]>([])
   const [blurred, setBlurred] = useState(true) // global toggle, on by default
   const [dimmed, setDimmed] = useState(false) // dim mode: hide all chrome
   const [popular, setPopular] = useState(false) // feed mode: random vs popular
   const [error, setError] = useState<string | null>(null)
-  const [loadingMore, setLoadingMore] = useState(false) // top-up in progress
+  const [loadingMore, setLoadingMore] = useState(false) // a fetch cycle is in flight
+  const [waitSeconds, setWaitSeconds] = useState<number | null>(null) // 503 wait: the auto-retry delay
   const [activeIndex, setActiveIndex] = useState(0) // card in the viewport
-  const loadingRef = useRef(false)
-  const nearEndRef = useRef(false) // proximity trigger's zone state (below)
+  const inFlightRef = useRef(false)
+  const terminalRef = useRef<TerminalState>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const waitTimerRef = useRef<number | undefined>(undefined)
+  // Ref mirrors of items/activeIndex: the buffer rule is evaluated
+  // from callbacks (retry, mode switch, the wait timer) whose
+  // closures may predate the latest render, so — like popularRef —
+  // the rule reads refs, never state.
+  const itemsRef = useRef<Sauce[]>([])
+  const activeIndexRef = useRef(0)
   // Persisted per-mode seen lists, loaded lazily on first render;
   // seenRef starts as the initial mode's (random's) list, so IDs
   // served in earlier sessions already count as seen.
   const seenListsRef = useRef<SeenLists | null>(null)
   if (seenListsRef.current === null) seenListsRef.current = loadSeen()
   const seenRef = useRef<Set<number>>(new Set(seenListsRef.current.random))
-  const sentinelRef = useRef<HTMLDivElement>(null)
   const feedRef = useRef<HTMLDivElement>(null)
   const popularRef = useRef(false)
-  const genRef = useRef(0) // bumped on mode switch; stale loads discard
+  const genRef = useRef(0) // bumped on mode switch; stale cycles discard
 
-  const loadMore = useCallback(async (n = BATCH_SIZE) => {
-    if (loadingRef.current) return
-    loadingRef.current = true
+  // One fetch cycle for generation `gen`: fetch one sauce and
+  // append it, per the machine described above. Never throws.
+  const runCycle = useCallback(async (gen: number) => {
+    inFlightRef.current = true
     setLoadingMore(true)
-    const gen = genRef.current
+    const controller = new AbortController()
+    abortRef.current = controller
     const mode: FeedMode = popularRef.current ? "popular" : "random"
     try {
-      // Never show the same sauce twice. Keep fetching until the
-      // batch is filled or the attempt cap is hit, ACCUMULATING the
-      // fresh items across attempts: with the persisted seen lists,
-      // a batch can legitimately come back mostly-seen (1 fresh of
-      // 3), and stopping at the first non-empty batch would grow
-      // the feed one card at a time. An item the server re-serves
-      // within this same load is accumulated only once (the seen
-      // set itself is updated after the loop).
-      const fresh: Sauce[] = []
-      const freshIds = new Set<number>()
-      let sawDuplicates = false
-      for (let attempt = 0; attempt < 5 && fresh.length < n; attempt++) {
-        const more = n === 1 ? [await fetchNextSauce(mode)] : await fetchSauceBatch(n, mode)
-        for (const s of more) {
-          if (seenRef.current.has(s.id)) {
-            sawDuplicates = true
-          } else if (!freshIds.has(s.id)) {
-            freshIds.add(s.id)
-            fresh.push(s)
-          }
-        }
-      }
-      if (genRef.current !== gen) return // mode switched mid-load — discard
-      // Append at most n: an over-filled final attempt's extras are
-      // NOT marked seen, so they stay eligible for a later batch.
-      const appended = fresh.slice(0, n)
-      appended.forEach((s) => seenRef.current.add(s.id))
-      if (appended.length) {
-        // Persist the merged seen set for this mode, so the next
-        // session (refresh, tomorrow) starts from it.
+      for (let attempt = 0; attempt < PREFETCH_ATTEMPTS; attempt++) {
+        const s = await fetchNextSauce(mode, controller.signal)
+        if (genRef.current !== gen) return // stale: discard silently
+        if (seenRef.current.has(s.id)) continue // duplicate: bounded retry
+        // Unique: append NOW and persist NOW — the card is the
+        // user's from this moment, whatever later cycles do.
+        seenRef.current.add(s.id)
         const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
         lists[mode] = [...seenRef.current]
         saveSeen(lists)
-        setItems((prev) => [...prev, ...appended])
-        setError(null) // a successful load clears any earlier failure notice
-      } else if (sawDuplicates) {
-        // Every attempt came back already-seen: the supply is
-        // exhausted for now. Say so — the error bar offers Retry,
-        // and retrying re-arms the triggers — instead of leaving
-        // the feed silently dead-ended on its last card. (A batch
-        // that merely returns empty is not this: nothing was
-        // offered, so there is nothing to report.)
+        const next = [...itemsRef.current, s]
+        itemsRef.current = next
+        setItems(next)
+        setError(null) // a successful append clears any earlier failure notice
+        return
+      }
+      // Every attempt came back already-seen: the supply is
+      // exhausted for now. Say so — the error pill offers Retry —
+      // instead of leaving the feed silently dead-ended.
+      if (genRef.current === gen) {
+        terminalRef.current = "exhausted"
         setError("No new sauce right now.")
       }
-    } catch {
-      if (genRef.current === gen) {
+    } catch (error) {
+      // Aborts (mode switch, unmount) and stale generations are
+      // silent: the caller has already moved on.
+      if (isAbortError(error) || genRef.current !== gen) return
+      if (
+        error instanceof ApiError &&
+        error.status === 503 &&
+        error.retryAfterSeconds != null
+      ) {
+        // Capacity/cooldown wait: not an error — the placeholder
+        // carries the message and the auto-retry fires when the
+        // server's window (already clamped by the API layer) ends.
+        // apiFetch's own retries ran first, so this wait is the
+        // second line of defence, not the first.
+        const seconds = error.retryAfterSeconds
+        terminalRef.current = "waiting"
+        setWaitSeconds(seconds)
+        waitTimerRef.current = window.setTimeout(() => {
+          waitTimerRef.current = undefined
+          if (genRef.current !== gen) return
+          terminalRef.current = null
+          setWaitSeconds(null)
+          ensurePrefetchRef.current()
+        }, seconds * 1000)
+      } else {
+        terminalRef.current = "failed"
         setError("Could not load sauce. Check your connection and try again.")
       }
     } finally {
       if (genRef.current === gen) {
-        loadingRef.current = false
+        inFlightRef.current = false
         setLoadingMore(false)
       }
+    }
+  }, [])
+
+  // The buffer rule: start one cycle iff nothing is in flight, no
+  // terminal state is holding, and the buffer (unused cards ahead
+  // of the active one) is short — or the feed is empty, when the
+  // cycle is the initial load.
+  const ensurePrefetch = useCallback(() => {
+    if (inFlightRef.current) return
+    if (terminalRef.current !== null) return
+    const buffer = itemsRef.current.length - 1 - activeIndexRef.current
+    if (itemsRef.current.length > 0 && buffer >= 1) return
+    void runCycle(genRef.current)
+  }, [runCycle])
+
+  // The wait timer outlives runCycle's closure; this ref always
+  // points at the current ensurePrefetch for it to re-arm through.
+  const ensurePrefetchRef = useRef(ensurePrefetch)
+  useEffect(() => {
+    ensurePrefetchRef.current = ensurePrefetch
+  })
+
+  // The rule's trigger: mount (initial load), every append, every
+  // move of the active card, every mode switch. The in-flight and
+  // terminal guards make repeat firings harmless.
+  useEffect(() => {
+    ensurePrefetch()
+  }, [items.length, activeIndex, popular, ensurePrefetch])
+
+  // Unmount: cancel the in-flight cycle and any pending auto-retry.
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      if (waitTimerRef.current !== undefined) {
+        window.clearTimeout(waitTimerRef.current)
+      }
+    },
+    [],
+  )
+
+  const clearWaitTimer = useCallback(() => {
+    if (waitTimerRef.current !== undefined) {
+      window.clearTimeout(waitTimerRef.current)
+      waitTimerRef.current = undefined
     }
   }, [])
 
@@ -119,22 +204,30 @@ export function useSauceFeed() {
       seenRef.current = new Set(lists[nextPopular ? "popular" : "random"])
       popularRef.current = nextPopular
       setPopular(nextPopular)
-      genRef.current += 1 // invalidate any in-flight load
+      genRef.current += 1 // invalidate any in-flight cycle
+      abortRef.current?.abort() // and cancel it outright
+      clearWaitTimer()
+      terminalRef.current = null
+      setWaitSeconds(null)
+      inFlightRef.current = false
+      itemsRef.current = []
+      activeIndexRef.current = 0
       setItems([])
       setActiveIndex(0)
       setError(null)
-      loadingRef.current = false
       feedRef.current?.scrollTo({ top: 0 })
-      void loadMore(BATCH_SIZE)
+      ensurePrefetch()
     },
-    [loadMore],
+    [clearWaitTimer, ensurePrefetch],
   )
 
   const retry = useCallback(() => {
     setError(null)
-    nearEndRef.current = false // re-arm the proximity trigger too
-    void loadMore(BATCH_SIZE)
-  }, [loadMore])
+    clearWaitTimer() // a manual retry during a 503 wait fires NOW
+    terminalRef.current = null
+    setWaitSeconds(null)
+    ensurePrefetch()
+  }, [clearWaitTimer, ensurePrefetch])
 
   // Feed windowing: SauceFeed mounts only the cards within ±2 of the
   // active index (placeholders keep the scroll geometry identical).
@@ -146,7 +239,10 @@ export function useSauceFeed() {
     const el = feedRef.current
     if (!el || el.clientHeight <= 0) return
     const i = Math.round(el.scrollTop / el.clientHeight)
-    setActiveIndex((current) => (current === i ? current : i))
+    if (activeIndexRef.current !== i) {
+      activeIndexRef.current = i
+      setActiveIndex(i)
+    }
   }, [])
 
   const toggleBlur = useCallback(() => setBlurred((b) => !b), [])
@@ -155,41 +251,6 @@ export function useSauceFeed() {
   // useState — nothing persists across a reload, so reloading is
   // always a way out. Mode switches deliberately leave it alone.
   const toggleDim = useCallback(() => setDimmed((d) => !d), [])
-
-  useEffect(() => { void loadMore(BATCH_SIZE) }, [loadMore])
-
-  // Infinite scroll: when the sentinel (near the end) is visible, top
-  // up. The sentinel only exists once the feed view renders, so the
-  // observer is enabled only when there are items. The rootMargin
-  // pre-fires it a full viewport early — when the second-to-last
-  // card is on screen the sentinel is one card below the fold — so
-  // scroll-driven top-ups also start a card sooner.
-  const { isIntersecting } = useIntersectionObserver(
-    sentinelRef,
-    { threshold: 0.1, rootMargin: "0px 0px 100% 0px" },
-    items.length > 0,
-  )
-  useEffect(() => {
-    if (isIntersecting) void loadMore(BATCH_SIZE)
-  }, [isIntersecting, loadMore])
-
-  // Navigation that never reveals the sentinel (keyboard ↓ scrolls
-  // exactly one viewport and lands on a snap point, so the sentinel
-  // below the last card may never intersect) tops up through this
-  // trigger instead: it fires when the active card ENTERS the last
-  // two cards — second-to-last or last — a full card earlier than
-  // the old last-card-only trigger, so a slow batch is already in
-  // flight before the user reaches the end. Entry, not residence,
-  // is what fires: moving within the last two does not re-fire (an
-  // exhausted top-up must not spin), and scrolling away and back
-  // re-arms it. loadMore's in-flight guard dedupes this against
-  // the sentinel trigger.
-  useEffect(() => {
-    const nearEnd = items.length > 0 && activeIndex >= items.length - 2
-    const entered = nearEnd && !nearEndRef.current
-    nearEndRef.current = nearEnd
-    if (entered) void loadMore(BATCH_SIZE)
-  }, [activeIndex, items.length, loadMore])
 
   // Keyboard: ↑/↓ move between cards (the feed container scrolls by snap)
   useEffect(() => {
@@ -218,10 +279,10 @@ export function useSauceFeed() {
     switchMode,
     error,
     loadingMore,
+    waitSeconds,
     retry,
     activeIndex,
     onFeedScroll,
-    sentinelRef,
     feedRef,
   }
 }

@@ -86,6 +86,23 @@ test("arrow-down scrolls to a different card", async ({ page }) => {
     .not.toBe(before);
 });
 
+test("the next card is prefetched before any scrolling, with no top-up overlay", async ({
+  page,
+}) => {
+  await gotoFeed(page);
+  // One-ahead prefetch: a second card is already mounted without
+  // the user scrolling anywhere. The old batch feed announced its
+  // top-ups with a full-screen "Generating more sauce…" overlay —
+  // that overlay is gone; prefetching is silent.
+  await expect(page.locator("article")).toHaveCount(2);
+  await expect(page.getByText("Generating more sauce…")).toHaveCount(0);
+  // Advancing onto the prefetched card pulls the next one in
+  // behind it, still with no overlay.
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator("article")).toHaveCount(3);
+  await expect(page.getByText("Generating more sauce…")).toHaveCount(0);
+});
+
 test("mode switch relabels the feed and keeps cards coming", async ({
   page,
 }) => {

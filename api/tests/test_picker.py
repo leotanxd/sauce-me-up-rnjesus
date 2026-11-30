@@ -343,6 +343,147 @@ def test_batch_cap_rejects_extra_batches_with_a_fast_503():
     assert [item.id for item in results[0].items] == [1]
 
 
+# --- Prefetch plan: single-pick admission (next_single) -------------------
+
+
+class _DetailGateClient(FakeClient):
+    """Detail fetches for gated gallery IDs pause at a gate, so a
+    test can hold one admitted call inside its pick while another
+    call arrives. Ungated galleries flow through instantly."""
+
+    def __init__(self, *args, gated_ids=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self._gated_ids = set(gated_ids)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def get_gallery_details(self, gallery_id, deadline=None):
+        if gallery_id in self._gated_ids:
+            self.entered.set()
+            self.release.wait(timeout=10)
+        return super().get_gallery_details(gallery_id, deadline=deadline)
+
+
+def test_pick_cap_rejects_extra_single_picks_with_a_fast_503():
+    client = _BlockingDrawClient(draws=[1])
+    picker = make_picker(client, settings=Settings(max_concurrent_picks=1))
+    results: list = []
+    errors: list = []
+    thread = threading.Thread(
+        target=_call_in_thread,
+        args=(lambda: picker.next_single(), results, errors),
+    )
+    thread.start()
+    assert client.entered.wait(timeout=5)  # first pick holds the slot
+
+    with pytest.raises(HTTPException) as excinfo:
+        picker.next_single()
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.headers["Retry-After"] == "3"
+
+    client.release.set()
+    thread.join(timeout=5)
+    assert errors == []
+    assert results[0].id == 1
+
+
+def test_pick_slots_are_released_however_a_pick_ends():
+    settings = Settings(max_concurrent_picks=1)
+    # Success: a second call is admitted right after the first.
+    picker = make_picker(FakeClient(draws=[1, 2]), settings=settings)
+    assert picker.next_single().id == 1
+    assert picker.next_single().id == 2
+
+    # Mapped HTTP failure (draw failures -> 502): still released —
+    # a leaked slot would surface as the cap's 503 instead.
+    failing = make_picker(
+        FakeClient(draws=[RuntimeError("down")] * 4),
+        settings=settings,
+    )
+    for _ in range(2):
+        with pytest.raises(HTTPException) as excinfo:
+            failing.next_single()
+        assert excinfo.value.status_code == 502
+
+    # Non-HTTP failure (URL build inside _serve): still released.
+    boom = make_picker(_UrlBoomClient(draws=[2, 2]), settings=settings)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            boom.next_single()
+
+
+def test_saturated_pick_slots_do_not_block_batches():
+    client = _DetailGateClient(draws=[1, 2], gated_ids={1})
+    picker = make_picker(
+        client,
+        settings=Settings(max_concurrent_picks=1, max_concurrent_batches=1),
+    )
+    results: list = []
+    errors: list = []
+    thread = threading.Thread(
+        target=_call_in_thread,
+        args=(lambda: picker.next_single(), results, errors),
+    )
+    thread.start()
+    assert client.entered.wait(timeout=5)  # the pick slot is held
+
+    # The batch semaphore is independent: this batch is admitted
+    # and serves (its pick draws gallery 2, whose detail is ungated).
+    result = picker.batch(1)
+    assert [item.id for item in result.items] == [2]
+
+    client.release.set()
+    thread.join(timeout=5)
+    assert errors == []
+    assert results[0].id == 1
+
+
+def test_saturated_batch_slots_do_not_block_single_picks():
+    client = _DetailGateClient(draws=[1, 2], gated_ids={1})
+    picker = make_picker(
+        client,
+        settings=Settings(max_concurrent_picks=1, max_concurrent_batches=1),
+    )
+    results: list = []
+    errors: list = []
+    thread = threading.Thread(
+        target=_call_in_thread,
+        args=(lambda: picker.batch(1), results, errors),
+    )
+    thread.start()
+    assert client.entered.wait(timeout=5)  # the batch slot is held
+
+    # A single pick is admitted on its own semaphore and serves.
+    assert picker.next_single().id == 2
+
+    client.release.set()
+    thread.join(timeout=5)
+    assert errors == []
+    assert [item.id for item in results[0].items] == [1]
+
+
+def test_direct_next_is_never_pick_capped():
+    # next() is the batch's unit of work: with every pick slot held,
+    # a direct call (what _batch submits) still serves.
+    client = _DetailGateClient(draws=[1, 2], gated_ids={1})
+    picker = make_picker(client, settings=Settings(max_concurrent_picks=1))
+    results: list = []
+    errors: list = []
+    thread = threading.Thread(
+        target=_call_in_thread,
+        args=(lambda: picker.next_single(), results, errors),
+    )
+    thread.start()
+    assert client.entered.wait(timeout=5)  # the one pick slot is held
+
+    assert picker.next().id == 2
+
+    client.release.set()
+    thread.join(timeout=5)
+    assert errors == []
+    assert results[0].id == 1
+
+
 class _DeadlineRecordingClient(FakeClient):
     """Records the deadline each draw is handed."""
 

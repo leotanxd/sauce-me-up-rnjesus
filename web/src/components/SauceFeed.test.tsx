@@ -1,13 +1,29 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Sauce } from "../types"
-import { IntersectionObserverStub } from "../test/setup"
 
-vi.mock("../lib/api", () => ({
-  fetchNextSauce: vi.fn(),
-  fetchSauceBatch: vi.fn(),
-  fetchSaucePages: vi.fn(),
-}))
+vi.mock("../lib/api", () => {
+  // A faithful ApiError stand-in (see useSauceFeed.test.tsx): the
+  // hook branches on instanceof + retryAfterSeconds.
+  class ApiError extends Error {
+    readonly status: number
+    readonly path: string
+    readonly retryAfterSeconds?: number
+    constructor(status: number, path: string, retryAfterSeconds?: number) {
+      super(`API ${status}`)
+      this.name = "ApiError"
+      this.status = status
+      this.path = path
+      this.retryAfterSeconds = retryAfterSeconds
+    }
+  }
+  return {
+    ApiError,
+    fetchNextSauce: vi.fn(),
+    fetchSauceBatch: vi.fn(),
+    fetchSaucePages: vi.fn(),
+  }
+})
 
 // Cards page through the load gate; stub it resolved (cache-hot),
 // as the card tests do — jsdom's Image never fires load.
@@ -15,11 +31,14 @@ vi.mock("../lib/waitForImage", () => ({
   waitForImage: vi.fn(() => Promise.resolve()),
 }))
 
+import { ApiError, fetchNextSauce, fetchSauceBatch, fetchSaucePages } from "../lib/api"
+import { waitForImage } from "../lib/waitForImage"
 import SauceFeed from "./SauceFeed"
-import ModeToggle from "./ModeToggle"
-import { fetchSauceBatch, fetchSaucePages } from "../lib/api"
 
+const mockNext = vi.mocked(fetchNextSauce)
 const mockBatch = vi.mocked(fetchSauceBatch)
+const mockPages = vi.mocked(fetchSaucePages)
+const mockWaitForImage = vi.mocked(waitForImage)
 
 const sauce = (id: number): Sauce => ({
   id,
@@ -29,49 +48,71 @@ const sauce = (id: number): Sauce => ({
   pageCount: 5,
 })
 
+const PAGES = [1, 2, 3, 4, 5].map((n) => `https://img.example/p${n}.jpg`)
+
 const region = (container: HTMLElement) => container.querySelector("[aria-live='polite']")
 
-// Dim is rendered per card now (it scrolls with the card), so a
-// loaded feed shows one Dim: OFF button per mounted card — never a
-// single feed-level pill. Mounted neighbour cards are aria-hidden
-// (off-screen treatment), so presence checks must include hidden
-// elements — `hidden: true` is exactly that.
+// Dim is rendered per card (it scrolls with the card), so a loaded
+// feed shows one Dim: OFF button per mounted card. Mounted
+// neighbour cards are aria-hidden (off-screen treatment), so
+// presence checks must include hidden elements — `hidden: true`.
 const dimOffButtons = () =>
   screen.getAllByRole("button", { name: "Dim: OFF", hidden: true })
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+/** A fetch that never settles: a cycle parked in flight. */
+const hanging = () => new Promise<Sauce>(() => {})
+
+/**
+ * The settled feed, component view: the hook serves the viewed
+ * card and prefetches exactly one successor, so a healthy feed
+ * mounts TWO cards (two "Dim: OFF" buttons) — the re-based
+ * steady state every count in this file assumes.
+ */
+function mockSettledFeed() {
+  let id = 1
+  mockNext.mockImplementation(async () => sauce(id++))
+}
+
 beforeEach(() => {
+  cleanup()
   vi.resetAllMocks()
-  IntersectionObserverStub.reset()
-  // The feed hook persists its seen set in localStorage: wipe it so
-  // one test's served IDs never filter another test's batches.
   window.localStorage.clear()
-  vi.mocked(fetchSaucePages).mockResolvedValue([])
+  // resetAllMocks wipes factory implementations too: re-stub the
+  // auxiliaries every card relies on (page lists, the load gate).
+  mockPages.mockResolvedValue(PAGES)
+  mockWaitForImage.mockImplementation(() => Promise.resolve())
 })
 
 afterEach(() => {
-  cleanup()
+  // Tests that freeze time must not leak the fake clock into the
+  // next test (vitest does not reset it on its own).
+  vi.useRealTimers()
 })
 
-describe("SauceFeed live region", () => {
-  it("announces the new mode after a switch", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
+describe("SauceFeed live-region announcements", () => {
+  it("announces the active mode to screen readers on switch", async () => {
+    mockSettledFeed()
     const { container } = render(<SauceFeed />)
-    // Feed view up (per-card Dim pills exist only there), region quiet.
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
-    expect(region(container)?.textContent).toBe("")
+    // Both the viewed card and its prefetched successor are mounted.
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
 
-    // A full 3-item batch: a shorter first batch would put the
-    // fresh feed inside the top-up zone (second-to-last = first
-    // card), and its top-up against this standing mock would
-    // legitimately exhaust and announce that instead.
-    mockBatch.mockResolvedValue([sauce(10), sauce(11), sauce(12)])
     fireEvent.click(screen.getByRole("button", { name: "Popular" }))
+
     await waitFor(() => expect(region(container)?.textContent).toBe("Popular feed"))
   })
 
-  it("announces a load error", async () => {
-    mockBatch.mockRejectedValue(new Error("backend down"))
+  it("announces a load error to screen readers", async () => {
+    mockNext.mockRejectedValue(new Error("backend down"))
     const { container } = render(<SauceFeed />)
+
     await waitFor(() =>
       expect(region(container)?.textContent).toBe(
         "Could not load sauce. Check your connection and try again.",
@@ -80,246 +121,310 @@ describe("SauceFeed live region", () => {
   })
 })
 
-describe("SauceFeed a11y: mode label and off-screen cards", () => {
-  it("labels <main> for the current mode and updates the label on switch", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-    const { container } = render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
-    expect(container.querySelector("main")?.getAttribute("aria-label")).toBe(
-      "Random sauce feed",
-    )
+describe("SauceFeed main landmark", () => {
+  it("labels <main> with the active mode for assistive technology", async () => {
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
 
-    mockBatch.mockResolvedValue([sauce(10), sauce(11), sauce(12)])
+    expect(screen.getByRole("main", { name: "Random sauce feed" })).toBeTruthy()
+
     fireEvent.click(screen.getByRole("button", { name: "Popular" }))
+
     await waitFor(() =>
-      expect(container.querySelector("main")?.getAttribute("aria-label")).toBe(
-        "Popular sauce feed",
-      ),
+      expect(screen.getByRole("main", { name: "Popular sauce feed" })).toBeTruthy(),
     )
   })
 
-  it("keeps mounted neighbour cards inert and aria-hidden; the current card stays live", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-    const { container } = render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
+  it("marks only the current card interactive; neighbour cards are inert", async () => {
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
 
-    const articles = [...container.querySelectorAll("article")]
+    // Grow the feed to three cards: advance into the prefetched
+    // card (the buffer rule fetches its successor), then scroll
+    // back to the top so card 1 is the current one again.
+    const main = screen.getByRole("main")
+    Object.defineProperty(main, "clientHeight", {
+      value: 800,
+      configurable: true,
+    })
+    main.scrollTop = 800
+    fireEvent.scroll(main)
+    await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(3))
+    main.scrollTop = 0
+    fireEvent.scroll(main)
+
+    // SauceCard keeps every card's subtree mounted; the current
+    // card alone stays in the accessibility tree and tab order.
+    const articles = document.querySelectorAll("article")
     expect(articles).toHaveLength(3)
-    // The current card (index 0) is fully exposed and interactive.
+    // React assigns inert as a DOM property (it does not reflect
+    // to an attribute in jsdom), so check property-or-attribute.
+    const isInert = (el: Element) =>
+      (el as HTMLElement).inert === true || el.hasAttribute("inert")
+    expect(isInert(articles[0])).toBe(false)
     expect(articles[0].getAttribute("aria-hidden")).toBeNull()
-    expect((articles[0] as HTMLElement).inert).toBe(false)
-    // Its mounted neighbours are out of the tab order and the
-    // accessibility tree until scrolled to.
-    for (const article of articles.slice(1)) {
-      expect(article.getAttribute("aria-hidden")).toBe("true")
-      expect((article as HTMLElement).inert).toBe(true)
+    for (const card of [articles[1], articles[2]]) {
+      expect(isInert(card)).toBe(true)
+      expect(card.getAttribute("aria-hidden")).toBe("true")
     }
-    // Role queries agree: only the current card's controls are
-    // reachable without opting into hidden elements.
+    // The neighbouring cards' buttons are out of the a11y tree, so
+    // the role query (visible only) sees only the current card's.
     expect(screen.getAllByRole("button", { name: "Dim: OFF" })).toHaveLength(1)
   })
 })
 
-describe("SauceFeed Dim placement", () => {
-  it("renders one per-card Dim toggle per mounted card, inside the corner-anchored column", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
+describe("SauceFeed card chrome", () => {
+  it("keeps Dim out of the card headers: one Dim control per mounted card, in its column", async () => {
+    mockSettledFeed()
     render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
-    for (const dim of dimOffButtons()) {
-      expect(dim.className).not.toContain("fixed")
-      const column = dim.parentElement!
-      expect(column.className).toContain("bottom-[max(1rem,env(safe-area-inset-bottom))]")
-      expect(column.className).toContain("right-[max(1rem,env(safe-area-inset-right))]")
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
+
+    // Exactly one Dim per mounted card (the settled feed mounts
+    // two), and none of them lives in a card's header bar.
+    const headers = document.querySelectorAll("header")
+    expect(headers.length).toBe(2)
+    for (const header of headers) {
+      expect(header.textContent ?? "").not.toContain("Dim")
     }
+    for (const button of dimOffButtons()) {
+      expect(button.closest("header")).toBeNull()
+      expect(button.closest("article")).not.toBeNull()
+    }
+  })
+})
+
+describe("SauceFeed prefetch placeholder", () => {
+  it("shows an inline placeholder card — never the old full-screen overlay — while a prefetch is pending", async () => {
+    const prefetch = deferred<Sauce>()
+    mockNext
+      .mockResolvedValueOnce(sauce(1))
+      .mockReturnValueOnce(prefetch.promise)
+      .mockImplementation(() => hanging())
+    render(<SauceFeed />)
+    await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
+    await waitFor(() => expect(mockNext).toHaveBeenCalledTimes(2))
+
+    // The pending prefetch occupies the next scroll slot as a
+    // .sauce-card placeholder; the old overlay text is gone.
+    expect(screen.queryByText("Generating more sauce…")).toBeNull()
+    const placeholder = screen.getByText("Loading next sauce…").closest("div.sauce-card")
+    expect(placeholder).not.toBeNull()
+    expect(placeholder?.querySelector("article")).toBeNull()
+  })
+
+  it("shows the static busy label on the placeholder during a 503 wait, with no error pill", async () => {
+    mockNext
+      .mockResolvedValueOnce(sauce(1))
+      .mockRejectedValueOnce(new ApiError(503, "/api/sauce/next", 30))
+      .mockImplementation(() => hanging())
+    render(<SauceFeed />)
+    await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
+
+    await waitFor(() =>
+      expect(screen.getByText("Source is busy — retrying in ~30s")).toBeTruthy(),
+    )
+    // A wait is not a failure: no error pill, no Retry button.
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull()
+    expect(mockBatch).not.toHaveBeenCalled()
+  })
+
+  it("replaces the placeholder with the real card when the prefetch lands", async () => {
+    const prefetch = deferred<Sauce>()
+    mockNext
+      .mockResolvedValueOnce(sauce(1))
+      .mockReturnValueOnce(prefetch.promise)
+      .mockImplementation(() => hanging())
+    render(<SauceFeed />)
+    await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
+    await waitFor(() => expect(screen.getByText("Loading next sauce…")).toBeTruthy())
+
+    await act(async () => {
+      prefetch.resolve(sauce(2))
+    })
+    // The landed card takes the placeholder's slot — and with a
+    // card ahead of the viewed one again, no new placeholder shows.
+    await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(2))
+    expect(screen.queryByText("Loading next sauce…")).toBeNull()
   })
 })
 
 describe("SauceFeed mode-switch fade", () => {
-  it("holds the switch until the fade-out elapses", async () => {
+  const CARD_SELECTOR = "article, .sauce-card"
+
+  it("holds the old feed visible through the fade, then swaps", async () => {
     vi.useFakeTimers()
-    try {
-      mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-      render(<SauceFeed />)
-      await act(async () => {})
-      expect(dimOffButtons()).toHaveLength(3)
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await act(async () => {})
+    expect(document.querySelectorAll(CARD_SELECTOR).length).toBeGreaterThan(0)
 
-      mockBatch.mockClear()
-      mockBatch.mockResolvedValue([sauce(10)])
-      fireEvent.click(screen.getByRole("button", { name: "Popular" }))
-      // Fade-out in progress: no fetch for the new mode yet.
-      expect(mockBatch).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Popular" }))
 
-      await act(async () => {
-        vi.advanceTimersByTime(170)
-      })
-      expect(mockBatch).toHaveBeenCalledWith(5, "popular")
-    } finally {
-      vi.useRealTimers()
-    }
+    // Mid-fade the old cards are still mounted (the fade needs
+    // something to fade out) and no popular fetch has happened yet.
+    await act(async () => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(document.querySelectorAll(CARD_SELECTOR).length).toBeGreaterThan(0)
+    expect(mockNext.mock.calls.every(([mode]) => mode === "random")).toBe(true)
+
+    // The fade elapses: the switch lands and the new mode fetches.
+    await act(async () => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(mockNext).toHaveBeenCalledWith("popular", expect.any(AbortSignal))
   })
 
-  it("a re-click during the fade cancels the pending switch and honours the latest choice", async () => {
+  it("cancels a pending switch when the active mode is clicked again", async () => {
     vi.useFakeTimers()
-    try {
-      mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-      const { container } = render(<SauceFeed />)
-      await act(async () => {})
-      expect(dimOffButtons()).toHaveLength(3)
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await act(async () => {})
 
-      mockBatch.mockClear()
-      fireEvent.click(screen.getByRole("button", { name: "Popular" }))
-      expect(container.querySelector("main")?.className).toContain("opacity-0")
+    fireEvent.click(screen.getByRole("button", { name: "Popular" }))
+    // Still Random during the fade; clicking it again aborts the
+    // pending switch.
+    fireEvent.click(screen.getByRole("button", { name: "Random" }))
+    await act(async () => {
+      vi.advanceTimersByTime(500)
+    })
 
-      // Changed his mind mid-fade: back to Random. The fade must
-      // cancel on the spot — no pending Popular switch may land.
-      fireEvent.click(screen.getByRole("button", { name: "Random" }))
-      expect(container.querySelector("main")?.className).not.toContain("opacity-0")
-
-      await act(async () => {
-        vi.advanceTimersByTime(1000)
-      })
-      expect(mockBatch).not.toHaveBeenCalled()
-      // Still the random feed, still showing its cards.
-      expect(dimOffButtons()).toHaveLength(3)
-    } finally {
-      vi.useRealTimers()
-    }
+    // The original feed is untouched: still settled on random, and
+    // no fetch ever went out for popular.
+    expect(dimOffButtons()).toHaveLength(2)
+    expect(mockNext.mock.calls.every(([mode]) => mode === "random")).toBe(true)
   })
 })
 
 describe("ModeToggle focus ring", () => {
-  it("gives the selected (ember-filled) button a white ring, the other an ember ring", () => {
-    render(<ModeToggle popular={false} onSwitch={() => {}} />)
+  it("gives the selected mode the white ring and the other the ember ring", async () => {
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
+
     const random = screen.getByRole("button", { name: "Random" })
     const popular = screen.getByRole("button", { name: "Popular" })
-    // Random is selected: an ember ring would vanish on its ember
-    // fill, so it gets the white ring instead.
+
+    // The selected button (Random at rest) wears the ember fill,
+    // so its focus ring is white — an ember ring would vanish on
+    // the fill. Both rings are inset (the group clips overflow).
     expect(random.className).toContain("bg-ember")
     expect(random.className).toContain("focus-visible:ring-white")
-    expect(random.className).not.toContain("focus-visible:ring-ember")
-    // Popular is unselected: the ember ring, unchanged.
+    expect(popular.className).not.toContain("bg-ember")
     expect(popular.className).toContain("focus-visible:ring-ember")
-    expect(popular.className).not.toContain("focus-visible:ring-white")
-    // Both rings stay inset (the group container clips overflow).
-    expect(random.className).toContain("focus-visible:ring-inset")
-    expect(popular.className).toContain("focus-visible:ring-inset")
+    for (const button of [random, popular]) {
+      expect(button.className).toContain("focus-visible:ring-2")
+      expect(button.className).toContain("focus-visible:ring-inset")
+    }
   })
 
-  it("moves the white ring with the selection", () => {
-    render(<ModeToggle popular={true} onSwitch={() => {}} />)
-    const popular = screen.getByRole("button", { name: "Popular" })
-    const random = screen.getByRole("button", { name: "Random" })
-    expect(popular.className).toContain("bg-ember")
-    expect(popular.className).toContain("focus-visible:ring-white")
-    expect(popular.className).not.toContain("focus-visible:ring-ember")
-    expect(random.className).toContain("focus-visible:ring-ember")
-    expect(random.className).not.toContain("focus-visible:ring-white")
+  it("moves the fill and white ring to Popular when it becomes the selected mode", async () => {
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
+
+    fireEvent.click(screen.getByRole("button", { name: "Popular" }))
+
+    await waitFor(() => {
+      const popular = screen.getByRole("button", { name: "Popular" })
+      const random = screen.getByRole("button", { name: "Random" })
+      expect(popular.className).toContain("bg-ember")
+      expect(popular.className).toContain("focus-visible:ring-white")
+      expect(random.className).not.toContain("bg-ember")
+      expect(random.className).toContain("focus-visible:ring-ember")
+    })
   })
 })
 
-describe("SauceFeed UI zoom", () => {
-  beforeEach(() => {
-    window.localStorage.clear()
-  })
-
-  afterEach(() => {
-    window.localStorage.clear()
-  })
-
-  const wrapperOf = (container: HTMLElement) =>
-    container.querySelector("main")!.parentElement as HTMLElement
-
-  it("publishes --ui-zoom on the wrapper and marks exactly the chrome groups .ui-zoom", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
+describe("SauceFeed UI zoom inventory", () => {
+  // The chrome groups the Ctrl+Shift+scroll zoom scales as units:
+  // the mode toggle, each card's header bar and bottom-right
+  // column, and the error pill. Anything chrome-like that mounts
+  // outside these groups would escape the zoom.
+  it("mounts all chrome inside the .ui-zoom groups (toggle, card header + column)", async () => {
+    mockSettledFeed()
     const { container } = render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
 
-    const wrapper = wrapperOf(container)
-    expect(wrapper.style.getPropertyValue("--ui-zoom")).toBe("1")
+    // The toggle + two groups per mounted card (header bar and
+    // right column); the settled feed mounts two cards.
+    expect(container.querySelectorAll(".ui-zoom")).toHaveLength(5)
 
-    // The scaled set: card header, the right column (rail + Dim +
-    // title/# as one unit), ModeToggle root. Cards have no footer
-    // any more — the Page X of Y line lives in the column.
-    expect(container.querySelector("header")!.className).toContain("ui-zoom")
-    expect(container.querySelector("footer")).toBeNull()
-    expect(dimOffButtons()[0].parentElement!.className).toContain("ui-zoom")
-    expect(screen.getByRole("group", { name: "Feed mode" }).className).toContain("ui-zoom")
+    // The toggle group carries both mode buttons.
+    const toggle = screen.getByRole("group", { name: "Feed mode" })
+    expect(toggle.classList.contains("ui-zoom")).toBe(true)
+    expect(toggle.contains(screen.getByRole("button", { name: "Random" }))).toBe(true)
+    expect(toggle.contains(screen.getByRole("button", { name: "Popular" }))).toBe(true)
 
-    // Exhaustive per-card inventory: within the first card, exactly
-    // two elements carry ui-zoom — the header and the right-column
-    // container (the image-error panel is absent in this render).
-    // Anything else gaining the class would double-scale, since
-    // nested zoom compounds — e.g. the Page X of Y line must scale
-    // only by inheritance through the column, never on its own.
-    const article = container.querySelector("article")!
-    const cardZoomed = [...article.querySelectorAll(".ui-zoom")]
-    expect(cardZoomed).toHaveLength(2)
-    expect(cardZoomed).toContain(article.querySelector("header"))
-    expect(cardZoomed).toContain(dimOffButtons()[0].parentElement)
+    // The first card holds exactly two zoom groups: its header bar
+    // (brand only) and its right column. The image side (tap
+    // layer, zoom surface) stays unscaled.
+    const firstCard = container.querySelector("article")
+    expect(firstCard?.querySelectorAll(".ui-zoom")).toHaveLength(2)
+    const header = firstCard?.querySelector("header.ui-zoom")
+    expect(header?.textContent).toContain("Sauce Me Up, RNJesus")
 
-    // Never scaled: the artwork subtree, the tap layer, the card
-    // and feed geometry, placeholders.
-    const img = container.querySelector("img")!
-    expect(img.className).not.toContain("ui-zoom")
-    expect((img as HTMLElement).style.getPropertyValue("zoom")).toBe("")
-    const zoomLayer = container.querySelector(".sauce-zoom-layer")!
-    expect(zoomLayer.className).not.toContain("ui-zoom")
-    const slideWrapper = zoomLayer.parentElement!
-    expect(slideWrapper.className).not.toContain("ui-zoom")
-    expect(screen.getAllByRole("button", { name: "Reveal image" })[0].className).not.toContain("ui-zoom")
-    expect(container.querySelector("article")!.className).not.toContain("ui-zoom")
-    expect(container.querySelector("main")!.className).not.toContain("ui-zoom")
-  })
-
-  it("Ctrl+Shift+wheel over the feed steps --ui-zoom; Ctrl+wheel leaves it alone", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-    const { container } = render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
-    const wrapper = wrapperOf(container)
-
-    const uiEvt = new WheelEvent("wheel", {
-      ctrlKey: true,
-      shiftKey: true,
-      deltaY: -100,
-      bubbles: true,
-      cancelable: true,
-    })
-    act(() => {
-      wrapper.dispatchEvent(uiEvt)
-    })
-    expect(uiEvt.defaultPrevented).toBe(true)
-    expect(parseFloat(wrapper.style.getPropertyValue("--ui-zoom"))).toBeCloseTo(1.16, 2)
-
-    const imgEvt = new WheelEvent("wheel", {
-      ctrlKey: true,
-      deltaY: -100,
-      bubbles: true,
-      cancelable: true,
-    })
-    act(() => {
-      wrapper.dispatchEvent(imgEvt)
-    })
-    expect(parseFloat(wrapper.style.getPropertyValue("--ui-zoom"))).toBeCloseTo(1.16, 2)
-  })
-
-  it("the mid-feed error bar's pill carries ui-zoom (its fixed wrapper does not scale)", async () => {
-    mockBatch.mockResolvedValue([sauce(1), sauce(2), sauce(3)])
-    render(<SauceFeed />)
-    await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
-
-    // Fail the next top-up: the error bar appears.
-    mockBatch.mockRejectedValue(new Error("backend down"))
-    const sentinelObserver = IntersectionObserverStub.instances.find((o) =>
-      [...o.elements].some((el) => (el as HTMLElement).className.includes("h-px")),
+    // The column carries the #number, the title, the page-count
+    // line, Dim, and the rail.
+    const column = Array.from(firstCard?.querySelectorAll(".ui-zoom") ?? []).find(
+      (el) => el.querySelector('button[aria-label="Next page"]'),
     )
-    expect(sentinelObserver).toBeTruthy()
-    await act(async () => {
-      sentinelObserver!.trigger([{ isIntersecting: true, intersectionRatio: 1 }])
+    expect(column).toBeTruthy()
+    expect(column?.textContent).toContain("#1")
+    expect(column?.textContent).toContain("Sauce 1")
+    expect(column?.contains(dimOffButtons()[0])).toBe(true)
+    const source = column?.querySelector("a")
+    expect(source?.getAttribute("href")).toBe("https://nhentai.net/g/1/")
+    expect(source?.textContent).toContain("Source")
+    expect(column?.querySelector('button[aria-label="Previous page"]')).not.toBeNull()
+    // The page line fills in once the active card's page list
+    // lands (fetched after a ~700 ms dwell).
+    await waitFor(
+      () => expect(column?.textContent).toContain("Page 1 of 5"),
+      { timeout: 3000 },
+    )
+  })
+
+  it("zooms the UI in on Ctrl+Shift+wheel over the feed", async () => {
+    mockSettledFeed()
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
+
+    const main = screen.getByRole("main")
+    fireEvent.wheel(main, { ctrlKey: true, shiftKey: true, deltaY: -100 })
+
+    // One standard 100-unit notch in: ×e^0.15 ≈ 1.16 (the
+    // exponential step in lib/uiZoom), published on the feed
+    // wrapper's --ui-zoom variable (the .ui-zoom groups consume
+    // it) and persisted.
+    const expected = String(Math.exp(0.15))
+    const wrapper = main.parentElement as HTMLElement
+    expect(wrapper.style.getPropertyValue("--ui-zoom")).toBe(expected)
+    expect(window.localStorage.getItem("sauce-ui-zoom")).toBe(expected)
+  })
+
+  it("keeps the error pill inside a .ui-zoom group", async () => {
+    mockNext
+      .mockResolvedValueOnce(sauce(1))
+      .mockResolvedValueOnce(sauce(2))
+      .mockImplementation(() => hanging())
+    render(<SauceFeed />)
+    await waitFor(() => expect(dimOffButtons()).toHaveLength(2))
+
+    // Fail the prefetch behind the last card: advancing into it
+    // runs the cycle, which rejects and raises the error pill.
+    mockNext.mockRejectedValueOnce(new Error("backend down"))
+    const main = screen.getByRole("main")
+    Object.defineProperty(main, "clientHeight", {
+      value: 800,
+      configurable: true,
     })
+    main.scrollTop = 800
+    fireEvent.scroll(main)
 
     const retry = await screen.findByRole("button", { name: "Retry" })
-    const pill = retry.parentElement!
-    expect(pill.className).toContain("ui-zoom")
-    expect(pill.parentElement!.className).not.toContain("ui-zoom")
+    expect(retry.closest(".ui-zoom")).not.toBeNull()
   })
 })

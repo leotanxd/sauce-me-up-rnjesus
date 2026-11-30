@@ -11,15 +11,22 @@ import {
 
 /** An API failure with its HTTP status preserved as data, so callers
  * can distinguish "not found" from "upstream down" without parsing
- * message strings. Message format is unchanged ("API 404"). */
+ * message strings. Message format is unchanged ("API 404").
+ * retryAfterSeconds carries the final response's Retry-After when
+ * it had a valid one (the backend's 503s do), parsed and clamped
+ * exactly as the retry loop clamps it — the feed's waiting state
+ * shows it and schedules its auto-retry from it. Absent when the
+ * response carried no usable header. */
 export class ApiError extends Error {
   readonly status: number
   readonly path: string
-  constructor(status: number, path: string) {
+  readonly retryAfterSeconds?: number
+  constructor(status: number, path: string, retryAfterSeconds?: number) {
     super(`API ${status}`)
     this.name = "ApiError"
     this.status = status
     this.path = path
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
@@ -89,26 +96,47 @@ function sleep(ms: number, outer?: AbortSignal): Promise<void> {
 }
 
 /**
+ * A response's Retry-After as raw milliseconds (delta-seconds or
+ * HTTP-date), or null when the header is absent or malformed.
+ * Header access is defensive — a response without a headers
+ * object (older mocks, odd proxies) yields null rather than
+ * throwing. No clamping or fallback here: the two callers apply
+ * their own (the retry loop clamps and falls back to its fixed
+ * schedule; ApiError clamps and converts to whole seconds).
+ */
+function parseRetryAfterMs(res: Response): number | null {
+  const raw = res.headers?.get?.("Retry-After")
+  if (!raw) return null
+  const value = raw.trim()
+  if (/^\d+$/.test(value)) {
+    return Number(value) * 1000
+  }
+  const parsed = Date.parse(value)
+  if (Number.isNaN(parsed)) return null
+  return Math.max(0, parsed - Date.now())
+}
+
+/**
  * The server-directed retry delay for a response, in ms: its
- * Retry-After header (delta-seconds or HTTP-date), clamped to
- * MAX_RETRY_AFTER_MS. Absent or malformed → the fallback (the fixed
- * schedule's delay for this attempt). Header access is defensive —
- * a response without a headers object (older mocks, odd proxies)
- * falls back rather than throwing.
+ * Retry-After header, clamped to MAX_RETRY_AFTER_MS. Absent or
+ * malformed → the fallback (the fixed schedule's delay for this
+ * attempt).
  */
 function retryAfterMs(res: Response, fallbackMs: number): number {
-  const raw = res.headers?.get?.("Retry-After")
-  if (!raw) return fallbackMs
-  const value = raw.trim()
-  let ms: number
-  if (/^\d+$/.test(value)) {
-    ms = Number(value) * 1000
-  } else {
-    const parsed = Date.parse(value)
-    if (Number.isNaN(parsed)) return fallbackMs
-    ms = Math.max(0, parsed - Date.now())
-  }
-  return Math.min(ms, MAX_RETRY_AFTER_MS)
+  const ms = parseRetryAfterMs(res)
+  return ms === null ? fallbackMs : Math.min(ms, MAX_RETRY_AFTER_MS)
+}
+
+/**
+ * The Retry-After an ApiError should carry, in whole seconds
+ * (rounded up — the wait must not start before the server's
+ * window), clamped to the same MAX_RETRY_AFTER_MS the retry loop
+ * honours. Undefined when the response had no usable header.
+ */
+function retryAfterSeconds(res: Response): number | undefined {
+  const ms = parseRetryAfterMs(res)
+  if (ms === null) return undefined
+  return Math.ceil(Math.min(ms, MAX_RETRY_AFTER_MS) / 1000)
 }
 
 /**
@@ -201,9 +229,12 @@ export async function fetchNextSauce(
 ): Promise<Sauce> {
   try {
     const res = await apiFetch("/api/sauce/next", { mode }, signal)
-    if (!res.ok) throw new ApiError(res.status, "/api/sauce/next")
+    if (!res.ok) throw new ApiError(res.status, "/api/sauce/next", retryAfterSeconds(res))
     return (await res.json()) as Sauce
   } catch (error) {
+    // An abort is the caller cancelling, not a backend failure:
+    // never let the demo fallback turn it into a sauce.
+    if (error instanceof DOMException && error.name === "AbortError") throw error
     if (DEMO_ENABLED) return demoSauce()
     throw error
   }
@@ -213,7 +244,7 @@ export async function fetchNextSauce(
 export async function fetchSaucePages(id: number, signal?: AbortSignal): Promise<string[]> {
   const path = `/api/sauce/${id}/pages`
   const res = await apiFetch(path, undefined, signal)
-  if (!res.ok) throw new ApiError(res.status, path)
+  if (!res.ok) throw new ApiError(res.status, path, retryAfterSeconds(res))
   const data = (await res.json()) as { images: string[] }
   return data.images
 }
@@ -225,10 +256,13 @@ export async function fetchSauceBatch(
 ): Promise<Sauce[]> {
   try {
     const res = await apiFetch("/api/sauce/batch", { n, mode }, signal)
-    if (!res.ok) throw new ApiError(res.status, "/api/sauce/batch")
+    if (!res.ok) throw new ApiError(res.status, "/api/sauce/batch", retryAfterSeconds(res))
     const data = (await res.json()) as { items: Sauce[] }
     return data.items
   } catch (error) {
+    // Same abort guard as fetchNextSauce: a cancelled batch is
+    // not demo content either.
+    if (error instanceof DOMException && error.name === "AbortError") throw error
     if (DEMO_ENABLED) {
       const { demoSauce: next } = await import("./demo")
       return Array.from({ length: n }, () => next())

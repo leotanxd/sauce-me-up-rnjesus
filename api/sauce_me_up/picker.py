@@ -63,9 +63,17 @@ class SaucePicker:
         # at most this many batch() calls run at once, across all
         # modes; extra callers get a fast 503 instead of queueing
         # behind slow upstream work. Distinct from batch_concurrency
-        # (threads WITHIN one batch). /next is not capped.
+        # (threads WITHIN one batch).
         self._batch_slots = threading.BoundedSemaphore(
             max(1, settings.max_concurrent_batches)
+        )
+        # Global single-pick cap (prefetch plan): the same pattern
+        # for /next, on its OWN semaphore. next() itself stays
+        # uncapped — it is the batch's unit of work, and gating it
+        # would double-gate batch picks; only the route-facing
+        # next_single() acquires a pick slot.
+        self._pick_slots = threading.BoundedSemaphore(
+            max(1, settings.max_concurrent_picks)
         )
 
     def _get_detail(
@@ -338,6 +346,41 @@ class SaucePicker:
             for gallery_id in reserved:
                 self._recent.forget(gallery_id)
             raise
+
+    def next_single(self, mode: FeedMode = FeedMode.RANDOM) -> SauceOut:
+        """The /next route's entry: one pick under the pick cap.
+
+        Mirrors the batch cap's pattern (batch()): a non-blocking
+        acquire, so a saturated service sheds the call with a fast
+        503 + Retry-After: "3" instead of queueing it behind slow
+        upstream work — the same detail text and brief Retry-After
+        as the batch cap's capacity rejection, deliberately distinct
+        from an upstream-cooldown 503, whose Retry-After carries the
+        real cooldown. The slot is released in finally, so no
+        exception, timeout, or dead route thread can leak it (picks
+        are synchronous; there is no async cancellation path here).
+        Admission is counted either way, and an admitted pick's wall
+        time is observed however the pick ends — served, failed, or
+        raised — so the duration summary describes admitted work,
+        while rejected picks show up in the admission counter.
+        """
+        if not self._pick_slots.acquire(blocking=False):
+            if self._metrics is not None:
+                self._metrics.pick_admission_rejected()
+            raise HTTPException(
+                status_code=503,
+                detail="The service is busy. Please retry shortly.",
+                headers={"Retry-After": "3"},
+            )
+        if self._metrics is not None:
+            self._metrics.pick_admission_accepted()
+        started = time.monotonic()
+        try:
+            return self.next(mode=mode)
+        finally:
+            self._pick_slots.release()
+            if self._metrics is not None:
+                self._metrics.observe_pick_duration(time.monotonic() - started)
 
     def batch(self, n: int, mode: FeedMode = FeedMode.RANDOM) -> BatchOut:
         # Global batch cap (§1.4): a rejected batch raises BEFORE the

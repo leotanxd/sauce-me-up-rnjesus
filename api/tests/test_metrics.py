@@ -46,7 +46,9 @@ def test_snapshot_shape_is_stable_from_boot():
     assert snap["counters"]["upstream.calls.search.2xx"] == 0
     assert snap["counters"]["upstream.calls.detail.network_error"] == 0
     assert snap["counters"]["picks.served"] == 0
-    assert snap["batchDurationSeconds"] == {
+    assert snap["counters"]["picks.admission.accepted"] == 0
+    assert snap["counters"]["picks.admission.rejected"] == 0
+    empty_summary = {
         "count": 0,
         "sum": 0.0,
         "max": 0.0,
@@ -59,6 +61,8 @@ def test_snapshot_shape_is_stable_from_boot():
             "over": 0,
         },
     }
+    assert snap["batchDurationSeconds"] == empty_summary
+    assert snap["pickDurationSeconds"] == empty_summary
 
 
 def test_batch_duration_buckets_and_summary():
@@ -73,6 +77,41 @@ def test_batch_duration_buckets_and_summary():
     assert summary["buckets"]["le_1s"] == 1
     assert summary["buckets"]["le_5s"] == 1
     assert summary["buckets"]["over"] == 1
+
+
+def test_pick_admission_and_duration_are_counted():
+    metrics = Metrics()
+    picker = make_picker(
+        FakeClient(draws=[61]),
+        settings=Settings(max_concurrent_picks=1),
+        metrics=metrics,
+    )
+    picker.next_single()
+    c = counters(metrics)
+    assert c["picks.admission.accepted"] == 1
+    assert c["picks.admission.rejected"] == 0
+    summary = metrics.snapshot()["pickDurationSeconds"]
+    assert summary["count"] == 1
+    # The pick summary mirrors the batch summary's shape exactly.
+    assert set(summary) == set(metrics.snapshot()["batchDurationSeconds"])
+    assert set(summary["buckets"]) == set(
+        metrics.snapshot()["batchDurationSeconds"]["buckets"]
+    )
+
+    # A shed call counts as rejected and observes no duration. (The
+    # slot is held directly here; the cap behaviour itself is
+    # covered in test_picker.)
+    picker._pick_slots.acquire()
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            picker.next_single()
+        assert excinfo.value.status_code == 503
+    finally:
+        picker._pick_slots.release()
+    c = counters(metrics)
+    assert c["picks.admission.accepted"] == 1
+    assert c["picks.admission.rejected"] == 1
+    assert metrics.snapshot()["pickDurationSeconds"]["count"] == 1
 
 
 # --- Upstream instrumentation (JsonHttpClient) -----------------------------

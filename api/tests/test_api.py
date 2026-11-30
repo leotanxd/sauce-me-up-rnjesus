@@ -22,14 +22,10 @@ class StubPicker:
     def __init__(self):
         self.calls: list = []
         self.fail_next = False
+        self.fail_next_single = False
         self.fail_batch = False
 
-    def next(self, mode=FeedMode.RANDOM, deadline=None):
-        self.calls.append(("next", mode))
-        if self.fail_next:
-            raise HTTPException(
-                status_code=502, detail="Upstream returned no galleries."
-            )
+    def _sauce(self):
         return SauceOut(
             id=7,
             title="Stub Gallery",
@@ -37,6 +33,30 @@ class StubPicker:
             first_image_url="https://cdn.example/galleries/7/1.jpg",
             page_count=12,
         )
+
+    def next(self, mode=FeedMode.RANDOM, deadline=None):
+        self.calls.append(("next", mode))
+        if self.fail_next:
+            raise HTTPException(
+                status_code=502, detail="Upstream returned no galleries."
+            )
+        return self._sauce()
+
+    def next_single(self, mode=FeedMode.RANDOM):
+        self.calls.append(("next_single", mode))
+        if self.fail_next_single:
+            # The pick-cap rejection's shape (picker.py next_single):
+            # a 503 carrying an integer Retry-After.
+            raise HTTPException(
+                status_code=503,
+                detail="The service is busy. Please retry shortly.",
+                headers={"Retry-After": "3"},
+            )
+        if self.fail_next:
+            raise HTTPException(
+                status_code=502, detail="Upstream returned no galleries."
+            )
+        return self._sauce()
 
     def batch(self, n, mode=FeedMode.RANDOM):
         self.calls.append(("batch", n, mode))
@@ -123,6 +143,23 @@ def test_unknown_api_path_is_json_404(client):
 def test_picker_502_surfaces(client, stub):
     stub.fail_next = True
     assert client.get("/api/sauce/next").status_code == 502
+
+
+def test_next_route_goes_through_next_single(client, stub):
+    # The /next route's entry is the capped next_single, not the
+    # uncapped next() the batch path uses.
+    response = client.get("/api/sauce/next")
+    assert response.status_code == 200
+    assert stub.calls[-1] == ("next_single", FeedMode.RANDOM)
+
+
+def test_next_route_503_from_the_pick_cap_surfaces_with_retry_after(client, stub):
+    # Shape only — the real cap is covered in test_picker; here the
+    # stub's cap-shaped 503 must cross the route with its header.
+    stub.fail_next_single = True
+    response = client.get("/api/sauce/next")
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "3"
 
 
 def test_batch_default_n_is_five(client, stub):

@@ -35,6 +35,16 @@ class Settings:
     # (REDUCE_502_ERRORS.md §1.4); extra callers get a fast 503 with
     # Retry-After instead of queueing behind slow upstream calls.
     max_concurrent_batches: int = 3
+    # Max single picks (/next) processed at once, across all modes
+    # (prefetch plan): extra callers get a fast 503 with
+    # Retry-After instead of queueing. Deliberately separate from
+    # the batch cap: batch picks run through next() as their unit
+    # of work and must not be double-gated. Worst-case concurrent
+    # picks overall = max_concurrent_batches * batch_concurrency
+    # (12) + this (4) = 16, all of them bounded by the shared
+    # upstream token budget, which is the real throughput limit;
+    # these caps bound thread pile-up, not throughput.
+    max_concurrent_picks: int = 4
     # Short-lived gallery-detail cache: /next fetches a detail, and
     # /pages for the same gallery usually follows seconds later.
     detail_ttl_seconds: float = 300.0

@@ -24,8 +24,9 @@ it's working.)
   server-side, and your browser remembers the last 500 per mode
   across visits, so scrolling never loops back on itself — not
   even after a refresh.
-- **Batches of 5 by default, generated concurrently** — the feed tops itself up
-  as you approach the end, so there's always another card.
+- **One sauce ahead, always** — the next sauce is prefetched while you read
+  the current one, so there's always another card — no waiting, no top-up
+  pauses.
 - **Blur on by default** — every image starts blurred; tap the image
   to show it.
 - **Image-only zoom** — pinch, double-tap, `Ctrl`+scroll or the
@@ -49,7 +50,7 @@ it's working.)
   easy clicking on desktop.
 - **Feed windowing** — only the cards near the one you're viewing
   are mounted, so long sessions stay light and smooth.
-- A loading animation while the next batch generates.
+- A loading animation while the next sauce loads.
 
 ## How to use it
 
