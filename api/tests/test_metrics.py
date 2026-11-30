@@ -23,7 +23,11 @@ from sauce_me_up.middleware import RequestIdMiddleware
 from sauce_me_up.routes.meta import create_meta_router
 from sauce_me_up.routes.sauce import create_sauce_router
 from sauce_me_up.upstream.client import NhentaiClient
-from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
+from sauce_me_up.upstream.errors import (
+    ResourceNotFoundError,
+    UpstreamBlocked,
+    UpstreamTransientError,
+)
 from sauce_me_up.upstream.http_client import JsonHttpClient
 from sauce_me_up.upstream.pools import FeedMode, SearchPool
 
@@ -191,19 +195,22 @@ def test_pick_outcomes_reroll_fallback_and_error():
     failing = FakeClient(
         draws=[31, 32],
         details={
-            31: RuntimeError("transient"),
-            32: RuntimeError("transient"),
+            31: UpstreamTransientError("transient", kind="transport"),
+            32: UpstreamTransientError("transient", kind="transport"),
         },
     )
     picker2 = make_picker(failing, metrics=metrics2)
-    # A transient detail failure serves the candidate unverified
-    # immediately (MD §1.1): no re-roll, no error — a fallback serve
-    # of the FIRST candidate, and the second draw is never spent.
+    # A classified transient detail failure serves the candidate
+    # unverified immediately (MD §1.1): no re-roll, no error — a
+    # fallback serve of the FIRST candidate, and the second draw is
+    # never spent. (Improvement plan C: only the typed classes reach
+    # the fallback, so the fixtures are typed now.)
     item = picker2.next()
     assert item.id == 31
     assert item.page_count is None
     c2 = counters(metrics2)
     assert c2["picks.fallback"] == 1
+    assert c2["picks.fallback.transport"] == 1
     assert c2["picks.rerolled"] == 0
     assert c2["picks.error"] == 0
 
@@ -217,11 +224,13 @@ def test_pick_outcomes_reroll_fallback_and_error():
 
 def test_fallback_serve_is_counted():
     metrics = Metrics()
-    # Every detail transiently fails: the FIRST candidate is served
-    # unverified immediately (MD §1.1) — one draw, one fallback,
-    # no re-rolls at all.
+    # Every detail fails with a classified transient: the FIRST
+    # candidate is served unverified immediately (MD §1.1) — one
+    # draw, one fallback, no re-rolls at all.
     draws = list(range(41, 49))
-    details = {gid: RuntimeError("transient") for gid in draws}
+    details = {
+        gid: UpstreamTransientError("transient", kind="transport") for gid in draws
+    }
     client = FakeClient(draws=draws, details=details)
     picker = make_picker(client, metrics=metrics)
     item = picker.next()

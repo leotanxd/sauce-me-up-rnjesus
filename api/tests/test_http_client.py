@@ -8,7 +8,11 @@ from email.utils import formatdate
 import httpx
 import pytest
 
-from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
+from sauce_me_up.upstream.errors import (
+    ResourceNotFoundError,
+    UpstreamBlocked,
+    UpstreamTransientError,
+)
 from sauce_me_up.upstream.http_client import JsonHttpClient
 
 URL = "https://nhentai.net/api/v2/search?query=language:english&page=1"
@@ -105,6 +109,47 @@ def test_malformed_json_raises(client, fake_transport):
     fake_transport.push_raw(b"this is not json{")
     with pytest.raises(RuntimeError):
         client.get_json(URL)
+
+
+# --- Improvement plan C: transient failures are classified at the source ---
+# The picker may serve unverified only for CLASSIFIED transients, so
+# the transport types them: deadline / transport / http_5xx become
+# UpstreamTransientError; parse and auth failures deliberately do not.
+
+
+def test_deadline_expiry_is_a_typed_transient(client, fake_transport):
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL, deadline=time.monotonic() - 1)
+    assert excinfo.value.kind == "deadline"
+    assert fake_transport.calls == []
+
+
+def test_connect_failure_is_a_typed_transient(client, fake_transport):
+    for _ in range(3):
+        fake_transport.push_url_error()
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL)
+    assert excinfo.value.kind == "transport"
+
+
+def test_500_exhaustion_is_a_typed_transient(client, fake_transport):
+    for _ in range(3):
+        fake_transport.push_http(500)
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL)
+    assert excinfo.value.kind == "http_5xx"
+
+
+def test_parse_and_auth_failures_are_not_typed_transients(client, fake_transport):
+    fake_transport.push_raw(b"this is not json{")
+    with pytest.raises(RuntimeError) as excinfo:
+        client.get_json(URL)
+    assert not isinstance(excinfo.value, UpstreamTransientError)
+
+    fake_transport.push_http(401)
+    with pytest.raises(RuntimeError) as excinfo:
+        client.get_json(URL)
+    assert not isinstance(excinfo.value, UpstreamTransientError)
 
 
 def test_last_success_at_recorded_on_success_only(client, fake_transport):

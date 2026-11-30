@@ -3,6 +3,12 @@
 import threading
 import time
 
+import pytest
+from conftest import make_picker
+from fastapi import HTTPException
+
+from sauce_me_up.config import Settings
+from sauce_me_up.upstream.client import NhentaiClient
 from sauce_me_up.upstream.http_client import JsonHttpClient
 from sauce_me_up.upstream.pools import FeedMode, SearchPool
 
@@ -261,3 +267,201 @@ def test_background_refill_failure_leaves_pool_usable():
     # The next draw falls back to a synchronous refill and serves.
     assert pool.next().id in range(301, 305)
     assert len(stub.calls) == 3
+
+
+# --- Improvement plan A: pool waits are bounded by the caller's deadline ---
+# A draw that finds the pool empty while another thread's refill is in
+# flight waits on the condition — but never past its own deadline. The
+# deadline error is the project's established one (a plain RuntimeError,
+# as the transport raises for its own deadline expiry).
+
+
+def _drained_pool_with_refill_in_flight(handler):
+    """A pool drained to empty with its background refill gate-blocked.
+
+    Draws 1-4 consume the first page (call 1); the second draw starts
+    the background refill (call 2), which the handler holds open.
+    """
+    stub = StubHttp(handler)
+    pool = SearchPool(stub, low_water_mark=3)
+    for _ in range(4):
+        pool.next()
+    # The background refill thread issues its call asynchronously;
+    # wait until it has actually started before proceeding.
+    deadline = time.monotonic() + 5
+    while len(stub.calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(stub.calls) == 2  # sync refill + the one background refill
+    return pool, stub
+
+
+def test_waiter_deadline_expires_while_a_refill_is_in_flight():
+    gate = threading.Event()
+
+    def handler(url, number):
+        if number == 2:
+            assert gate.wait(timeout=5)  # hold the background refill open
+        return search_payload([number * 100 + i for i in range(1, 5)], num_pages=1)
+
+    pool, stub = _drained_pool_with_refill_in_flight(handler)
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="deadline exceeded"):
+            pool.next(deadline=time.monotonic() + 0.3)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0  # gave up at ITS deadline, not the refill's
+        # The waiter never started a refill of its own.
+        assert len(stub.calls) == 2
+    finally:
+        gate.set()
+
+
+def test_waiter_is_served_when_the_refill_lands_before_its_deadline():
+    gate = threading.Event()
+
+    def handler(url, number):
+        if number == 2:
+            assert gate.wait(timeout=5)
+        return search_payload([number * 100 + i for i in range(1, 5)], num_pages=1)
+
+    pool, stub = _drained_pool_with_refill_in_flight(handler)
+    served = []
+    errors = []
+    waiter = threading.Thread(
+        target=lambda: _draw_into(pool, served, errors, deadline=time.monotonic() + 5)
+    )
+    waiter.start()
+    time.sleep(0.2)  # the waiter is parked on the condition
+    gate.set()  # the refill lands well inside the waiter's deadline
+    waiter.join(timeout=5)
+    assert errors == []
+    assert served[0] in range(201, 205)  # an item from the refilled page
+    assert len(stub.calls) == 2
+
+
+def test_spurious_notify_neither_serves_early_nor_waits_forever():
+    gate = threading.Event()
+
+    def handler(url, number):
+        if number == 2:
+            assert gate.wait(timeout=5)
+        return search_payload([number * 100 + i for i in range(1, 5)], num_pages=1)
+
+    pool, _stub = _drained_pool_with_refill_in_flight(handler)
+    served = []
+    errors = []
+    waiter = threading.Thread(
+        target=lambda: _draw_into(pool, served, errors, deadline=time.monotonic() + 0.6)
+    )
+    waiter.start()
+    time.sleep(0.2)  # the waiter is parked on the condition
+    try:
+        # A notify with NO state change behind it (no item, refill
+        # still in flight): the waiter must re-check and keep waiting.
+        state = pool._states[FeedMode.RANDOM]
+        with state.condition:
+            state.condition.notify_all()
+        time.sleep(0.2)
+        assert waiter.is_alive()  # still waiting: no early success
+        assert served == [] and errors == []
+        waiter.join(timeout=5)  # ...and it still ends at its deadline
+        assert served == []
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+    finally:
+        gate.set()
+        waiter.join(timeout=5)
+
+
+def test_refill_failure_wakes_a_waiter_which_refills_and_serves():
+    gate = threading.Event()
+
+    def handler(url, number):
+        if number == 2:
+            assert gate.wait(timeout=5)
+            raise RuntimeError("upstream down")
+        return search_payload([number * 100 + i for i in range(1, 5)], num_pages=1)
+
+    pool, stub = _drained_pool_with_refill_in_flight(handler)
+    served = []
+    errors = []
+    waiter = threading.Thread(target=lambda: _draw_into(pool, served, errors))
+    waiter.start()
+    time.sleep(0.2)  # the waiter is parked on the condition
+    gate.set()  # the in-flight refill fails, clearing its mark
+    waiter.join(timeout=5)
+    # The woken waiter became the refill owner itself and served from
+    # its own synchronous refill (call 3) — the controlled outcome.
+    assert errors == []
+    assert served[0] in range(301, 305)
+    assert len(stub.calls) == 3
+
+
+def test_concurrent_waiters_share_one_refill_and_get_distinct_items():
+    gate = threading.Event()
+
+    def handler(url, number):
+        if number == 2:
+            assert gate.wait(timeout=5)
+        return search_payload([number * 100 + i for i in range(1, 9)], num_pages=1)
+
+    stub = StubHttp(handler)
+    pool = SearchPool(stub, low_water_mark=3)
+    for _ in range(8):
+        pool.next()  # drain the 8-item first page; draw 6 starts the refill
+    assert len(stub.calls) == 2
+
+    served = []
+    errors = []
+    waiters = [
+        threading.Thread(
+            target=lambda: _draw_into(
+                pool, served, errors, deadline=time.monotonic() + 10
+            )
+        )
+        for _ in range(4)
+    ]
+    for waiter in waiters:
+        waiter.start()
+    time.sleep(0.3)  # every waiter is parked on the one refill
+    gate.set()
+    for waiter in waiters:
+        waiter.join(timeout=5)
+    assert errors == []
+    assert len(served) == 4
+    assert len(set(served)) == 4  # no duplicate IDs across waiters
+    assert all(item_id in range(201, 209) for item_id in served)
+    assert len(stub.calls) == 2  # exactly ONE refill served all four
+
+
+def _draw_into(pool, served, errors, deadline=None):
+    try:
+        served.append(pool.next(deadline=deadline).id)
+    except Exception as error:  # collected and asserted by the test
+        errors.append(error)
+
+
+def test_batch_stays_within_its_budget_while_a_refill_is_blocked():
+    # Composition check: pool waits are bounded by pick deadlines, so
+    # a batch whose refill never lands returns its 502 inside the
+    # batch budget instead of hanging on the condition.
+    gate = threading.Event()
+
+    def handler(url, number):
+        gate.wait(timeout=10)  # the search fetch never lands in time
+        return search_payload([1], num_pages=1)
+
+    stub = StubHttp(handler)
+    pool = SearchPool(stub, low_water_mark=0)
+    picker = make_picker(
+        NhentaiClient(pool=pool),
+        settings=Settings(batch_budget_seconds=0.5, pick_budget_seconds=0.5),
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(HTTPException) as excinfo:
+            picker.batch(2)
+        assert excinfo.value.status_code == 502
+        assert time.monotonic() - started < 2.0
+    finally:
+        gate.set()  # let the abandoned pick threads finish

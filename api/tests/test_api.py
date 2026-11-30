@@ -7,6 +7,7 @@ import time
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.middleware.cors import CORSMiddleware
 
 from sauce_me_up.app import create_app
 from sauce_me_up.routes.meta import build_health, create_meta_router
@@ -21,6 +22,7 @@ class StubPicker:
     def __init__(self):
         self.calls: list = []
         self.fail_next = False
+        self.fail_batch = False
 
     def next(self, mode=FeedMode.RANDOM, deadline=None):
         self.calls.append(("next", mode))
@@ -38,6 +40,14 @@ class StubPicker:
 
     def batch(self, n, mode=FeedMode.RANDOM):
         self.calls.append(("batch", n, mode))
+        if self.fail_batch:
+            # The batch-cap rejection's shape (picker.py): a 503
+            # carrying an integer Retry-After.
+            raise HTTPException(
+                status_code=503,
+                detail="The service is busy. Please retry shortly.",
+                headers={"Retry-After": "3"},
+            )
         items = [
             SauceOut(
                 id=100 + i,
@@ -113,6 +123,45 @@ def test_unknown_api_path_is_json_404(client):
 def test_picker_502_surfaces(client, stub):
     stub.fail_next = True
     assert client.get("/api/sauce/next").status_code == 502
+
+
+def test_batch_default_n_is_five(client, stub):
+    # Contract guard for the two-language mirror (config.ts
+    # BATCH_SIZE <-> the route's Query default): a batch request
+    # with NO n asks the picker for the default of 5.
+    response = client.get("/api/sauce/batch")
+    assert response.status_code == 200
+    assert stub.calls[-1] == ("batch", 5, FeedMode.RANDOM)
+
+
+@pytest.fixture
+def cors_client(stub):
+    """The app as create_app wires it: CORS in front of the routes,
+    with Retry-After exposed (a cross-origin browser hides response
+    headers JS may not read — the frontend's retry loop reads it)."""
+    app = FastAPI()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_methods=["GET"],
+        allow_headers=["*"],
+        expose_headers=["Retry-After"],
+    )
+    app.include_router(create_sauce_router(stub))
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_503_retry_after_present_and_exposed_cross_origin(cors_client, stub):
+    stub.fail_batch = True
+    response = cors_client.get(
+        "/api/sauce/batch", headers={"Origin": "http://localhost:5173"}
+    )
+    assert response.status_code == 503
+    # The header itself: an integer number of seconds.
+    assert response.headers["retry-after"] == "3"
+    # ...and a cross-origin browser may actually read it.
+    exposed = response.headers.get("access-control-expose-headers", "")
+    assert "retry-after" in exposed.lower()
 
 
 @pytest.mark.parametrize(

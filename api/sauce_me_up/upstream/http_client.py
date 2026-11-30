@@ -5,7 +5,10 @@ per-attempt timeouts, exponential backoff with jitter, honoring the
 upstream's Retry-After header, hard deadline support, and mapping HTTP
 statuses to exceptions (404 -> ResourceNotFoundError, 401 ->
 RuntimeError, 403/429 -> UpstreamBlocked with a process-wide cooldown,
-5xx and network errors -> retried, then RuntimeError).
+5xx and network errors -> retried, then UpstreamTransientError — as
+are local deadline expiries — so callers can tell a classified
+transient failure from an unclassified one; JSON parse failures stay
+plain RuntimeError on purpose).
 
 The wire itself is a pooled httpx client (Package 3): connections are
 kept alive and reused across calls instead of paying a fresh TCP+TLS
@@ -43,7 +46,11 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from sauce_me_up.request_context import RequestIdLogFilter
-from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
+from sauce_me_up.upstream.errors import (
+    ResourceNotFoundError,
+    UpstreamBlocked,
+    UpstreamTransientError,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(RequestIdLogFilter())
@@ -302,7 +309,9 @@ class JsonHttpClient:
                     delay = max(delay, retry_after)
             left = remaining()
             if left is not None and delay > left:
-                raise RuntimeError("Upstream request deadline exceeded.")
+                raise UpstreamTransientError(
+                    "Upstream request deadline exceeded.", kind="deadline"
+                )
             time.sleep(delay)
 
         endpoint_class = self._endpoint_class(url)
@@ -312,7 +321,9 @@ class JsonHttpClient:
                 self._metrics.upstream_retry()
             left = remaining()
             if left is not None and left <= 0:
-                raise RuntimeError("Upstream request deadline exceeded.")
+                raise UpstreamTransientError(
+                    "Upstream request deadline exceeded.", kind="deadline"
+                )
             # Every attempt spends a real upstream request, so every
             # attempt spends a budget token; the bucket waits for a
             # token unless that would overrun the deadline.
@@ -345,7 +356,9 @@ class JsonHttpClient:
                     sleep_before_retry(attempt, None)
                     continue
 
-                raise RuntimeError(f"Could not connect to the API: {error}") from error
+                raise UpstreamTransientError(
+                    f"Could not connect to the API: {error}", kind="transport"
+                ) from error
 
             status_code = response.status_code
 
@@ -422,6 +435,14 @@ class JsonHttpClient:
                 sleep_before_retry(attempt, response.headers)
                 continue
 
+            # Only a 5xx is a classified transient; a stray non-5xx
+            # status reaching this raise stays a plain RuntimeError,
+            # indistinguishable from a parse failure on purpose.
+            if 500 <= status_code < 600:
+                raise UpstreamTransientError(
+                    f"Could not retrieve data from the API: HTTP {status_code}",
+                    kind="http_5xx",
+                )
             raise RuntimeError(
                 f"Could not retrieve data from the API: HTTP {status_code}"
             )

@@ -24,7 +24,7 @@ it's working.)
   server-side, and your browser remembers the last 500 per mode
   across visits, so scrolling never loops back on itself — not
   even after a refresh.
-- **Batches of 3, generated concurrently** — the feed tops itself up
+- **Batches of 5 by default, generated concurrently** — the feed tops itself up
   as you approach the end, so there's always another card.
 - **Blur on by default** — every image starts blurred; tap the image
   to show it.

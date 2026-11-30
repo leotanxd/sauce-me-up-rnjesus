@@ -119,6 +119,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=list(settings.cors_origins),
         allow_methods=["GET"],
         allow_headers=["*"],
+        # The frontend's retry loop reads Retry-After on 503s; without
+        # this, a cross-origin setup (VITE_API_BASE pointing straight
+        # at the API) would hide the header from JS. Same-origin
+        # serving — the default — is unaffected either way.
+        expose_headers=["Retry-After"],
     )
     app.add_middleware(CacheHeadersMiddleware)
     # Outermost: the request ID exists before anything else runs,

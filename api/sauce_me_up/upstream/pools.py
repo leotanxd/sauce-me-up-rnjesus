@@ -25,6 +25,7 @@ import contextvars
 import logging
 import random
 import threading
+import time
 from enum import StrEnum
 from urllib.parse import urlencode
 
@@ -233,9 +234,21 @@ class SearchPool:
                         start_background = True
                     break
                 if state.refilling:
-                    # A fetch for this mode is already in flight;
-                    # wait for it to land instead of duplicating it.
-                    state.condition.wait()
+                    # A fetch for this mode is already in flight; wait
+                    # for it to land instead of duplicating it — but
+                    # never past OUR deadline. (deadline is a
+                    # time.monotonic() timestamp, the same convention
+                    # the picker and transport use.) The remaining time
+                    # is recomputed at every wait, so a spurious wakeup
+                    # or a notify without an item just re-enters this
+                    # branch and waits only what is left.
+                    if deadline is None:
+                        state.condition.wait()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError("Upstream request deadline exceeded.")
+                        state.condition.wait(timeout=remaining)
                     continue
                 state.refilling = True
             # This thread owns the synchronous refill. The fetch runs

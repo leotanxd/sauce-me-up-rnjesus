@@ -26,6 +26,12 @@ ENDPOINT_CLASSES = ("search", "detail", "cdn", "other")
 STATUS_CLASSES = ("2xx", "3xx", "4xx", "5xx", "network_error")
 # Feed modes, for pool refill counts.
 POOL_MODES = ("random", "popular")
+# The classified transient failure classes a detail fetch can fail
+# with when a pick falls back to serving unverified (Availability
+# mode): the upstream blocked us, or an UpstreamTransientError kind.
+# A fixed tuple — the per-class fallback counters below are the only
+# label the fallback metric ever takes, so cardinality stays at 4.
+FALLBACK_CLASSES = ("blocked", "deadline", "transport", "http_5xx")
 
 # Batch-duration bucket bounds (seconds). A batch's wall time lands
 # in exactly one bucket: the first bound it fits, else "over".
@@ -60,6 +66,8 @@ def _initial_counters() -> dict[str, int]:
     counters["picks.served"] = 0
     counters["picks.rerolled"] = 0
     counters["picks.fallback"] = 0
+    for failure_class in FALLBACK_CLASSES:
+        counters[f"picks.fallback.{failure_class}"] = 0
     counters["picks.error"] = 0
     return counters
 
@@ -129,8 +137,14 @@ class Metrics:
     def pick_rerolled(self) -> None:
         self._incr("picks.rerolled")
 
-    def pick_fallback(self) -> None:
+    def pick_fallback(self, failure_class: str) -> None:
+        """An unverified serve, counted in the total AND under its
+        classified transient failure class (FALLBACK_CLASSES only —
+        an unknown class counts in the total alone, keeping the
+        snapshot's key set fixed)."""
         self._incr("picks.fallback")
+        if failure_class in FALLBACK_CLASSES:
+            self._incr(f"picks.fallback.{failure_class}")
 
     def pick_error(self) -> None:
         self._incr("picks.error")

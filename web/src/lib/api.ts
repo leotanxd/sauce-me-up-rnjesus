@@ -3,8 +3,10 @@ import {
   BATCH_SIZE,
   COLD_START_TIMEOUT_MS,
   FETCH_TIMEOUT_MS,
+  MAX_RETRY_AFTER_MS,
   RETRYABLE_STATUSES,
   RETRY_DELAYS_MS,
+  RETRY_TOTAL_BUDGET_MS,
 } from "./config"
 
 /** An API failure with its HTTP status preserved as data, so callers
@@ -33,26 +35,97 @@ let hasHadSuccess = false // the first request may be waking a sleeping host
  * only exists from Safari 16 / Chrome 103 / Firefox 100 and cannot be
  * merged with a caller's signal; the controller + timer works on
  * every engine and composes with the caller's abort.
+ *
+ * One named handler serves both the timer and the caller-signal
+ * listener (abort() is idempotent), so done() can remove the EXACT
+ * listener that was registered: without that, every attempt would
+ * leave a listener (and its controller closure) on the caller's
+ * signal for the signal's whole lifetime. done() runs from
+ * apiFetch's finally on every path — success, HTTP error, network
+ * error, local timeout — and is itself idempotent.
  */
 function timeoutController(ms: number, outer?: AbortSignal) {
   const c = new AbortController()
-  const t = setTimeout(() => c.abort(), ms)
-  outer?.addEventListener("abort", () => c.abort(), { once: true })
-  return { signal: c.signal, done: () => clearTimeout(t) }
+  const onAbort = () => c.abort()
+  const t = setTimeout(onAbort, ms)
+  if (outer) {
+    // An already-aborted caller signal never fires its listener, so
+    // check up front: abort now rather than run until our timeout.
+    if (outer.aborted) c.abort()
+    else outer.addEventListener("abort", onAbort, { once: true })
+  }
+  return {
+    signal: c.signal,
+    done: () => {
+      clearTimeout(t)
+      outer?.removeEventListener("abort", onAbort)
+    },
+  }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
+/**
+ * A wait that the caller's signal can cut short: on abort it clears
+ * its timer, removes its listener, and rejects with an AbortError —
+ * the same rejection an aborted fetch produces, so callers cannot
+ * tell the two apart. (Retry sleeps sit outside apiFetch's
+ * try/finally, so this rejection propagates without another retry.)
+ */
+function sleep(ms: number, outer?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (outer?.aborted) {
+      reject(new DOMException("The operation was aborted.", "AbortError"))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(new DOMException("The operation was aborted.", "AbortError"))
+    }
+    const t = setTimeout(() => {
+      outer?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    outer?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+/**
+ * The server-directed retry delay for a response, in ms: its
+ * Retry-After header (delta-seconds or HTTP-date), clamped to
+ * MAX_RETRY_AFTER_MS. Absent or malformed → the fallback (the fixed
+ * schedule's delay for this attempt). Header access is defensive —
+ * a response without a headers object (older mocks, odd proxies)
+ * falls back rather than throwing.
+ */
+function retryAfterMs(res: Response, fallbackMs: number): number {
+  const raw = res.headers?.get?.("Retry-After")
+  if (!raw) return fallbackMs
+  const value = raw.trim()
+  let ms: number
+  if (/^\d+$/.test(value)) {
+    ms = Number(value) * 1000
+  } else {
+    const parsed = Date.parse(value)
+    if (Number.isNaN(parsed)) return fallbackMs
+    ms = Math.max(0, parsed - Date.now())
+  }
+  return Math.min(ms, MAX_RETRY_AFTER_MS)
 }
 
 /**
  * One API fetch with automatic retry for transient failures: a
  * 502/503/504 response or a network error (TypeError) is retried
- * twice with backoff (RETRY_DELAYS_MS). Our own timeout and caller
+ * twice. The wait before a retry is the response's Retry-After when
+ * it carries a valid one (the backend's 503s do), else the fixed
+ * backoff (RETRY_DELAYS_MS); network errors have no response, so
+ * they always use the fixed schedule. Our own timeout and caller
  * aborts are never retried — the caller has already given up. The
  * first request of the session gets the cold-start timeout (the
  * host may be waking); once anything has succeeded, the normal
- * FETCH_TIMEOUT_MS applies.
+ * FETCH_TIMEOUT_MS applies. Everything is bounded overall by
+ * RETRY_TOTAL_BUDGET_MS: per-attempt timeouts and retry sleeps are
+ * clipped to the remaining budget, and when it runs out the call
+ * settles with the last attempt's outcome, exactly as if the
+ * attempts had run out.
  */
 async function apiFetch(
   path: string,
@@ -66,28 +139,49 @@ async function apiFetch(
   const query = qs.toString()
   const url = `${API_BASE}${path}${query ? `?${query}` : ""}`
 
+  const startedAt = performance.now()
+  const remainingBudget = () => RETRY_TOTAL_BUDGET_MS - (performance.now() - startedAt)
+
+  let lastResponse: Response | undefined
+  let lastError: unknown
   for (let attempt = 0; ; attempt++) {
+    if (attempt > 0 && remainingBudget() <= 0) break
+    const baseTimeout = hasHadSuccess ? FETCH_TIMEOUT_MS : COLD_START_TIMEOUT_MS
     const { signal, done } = timeoutController(
-      hasHadSuccess ? FETCH_TIMEOUT_MS : COLD_START_TIMEOUT_MS,
+      Math.min(baseTimeout, Math.max(0, remainingBudget())),
       outer,
     )
+    let delay: number
     try {
       const res = await fetch(url, { signal })
       if (res.ok) hasHadSuccess = true
       if (res.ok || !RETRYABLE_STATUSES.has(res.status) || attempt >= RETRY_DELAYS_MS.length) {
         return res
       }
+      lastResponse = res
+      lastError = undefined
+      delay = retryAfterMs(res, RETRY_DELAYS_MS[attempt])
     } catch (error) {
       // Our own timeout or the caller's abort: do not retry. Network
       // errors (TypeError) get the same backoff as retryable statuses.
       if (signal.aborted || !(error instanceof TypeError) || attempt >= RETRY_DELAYS_MS.length) {
         throw error
       }
+      lastResponse = undefined
+      lastError = error
+      delay = RETRY_DELAYS_MS[attempt]
     } finally {
       done()
     }
-    await sleep(RETRY_DELAYS_MS[attempt])
+    const remaining = remainingBudget()
+    if (remaining <= 0) break
+    await sleep(Math.min(delay, remaining), outer)
   }
+  // The overall budget ran out mid-retry: settle with the last
+  // attempt's outcome — its response (whose status the caller turns
+  // into an ApiError) or its network error.
+  if (lastResponse !== undefined) return lastResponse
+  throw lastError
 }
 
 // Demo fallback so the feed is scrollable/testable with no backend

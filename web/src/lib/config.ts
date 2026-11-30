@@ -24,3 +24,21 @@ export const RETRYABLE_STATUSES = new Set([502, 503, 504])
 export const RETRY_DELAYS_MS = [1000, 3000]
 /** First request of a page load may hit a sleeping free-tier host (30-60s wake). */
 export const COLD_START_TIMEOUT_MS = 75_000
+/** Longest server-directed retry wait (ms) the client will honour.
+ * A retryable response's Retry-After (the backend's 503s carry one:
+ * 3s for batch saturation, up to 300s for an upstream cooldown) is
+ * clamped to this before use. Leo's deliberate choice (2026-11-29):
+ * 60s, NOT the backend's 300s maximum cooldown — retry sooner and
+ * accept that a retry may land inside a still-running cooldown and
+ * draw another 503, rather than park the feed's loading state for
+ * up to five minutes. The common server values (3s, 30s, 60s) are
+ * honoured in full; only the extreme tail is cut. */
+export const MAX_RETRY_AFTER_MS = 60_000
+/** Overall wall-clock budget (ms) for one apiFetch call, retries
+ * included. Derived, not a fourth magic number: one cold-start
+ * attempt + one normal attempt + one maximum server-directed wait
+ * (75s + 35s + 60s = 170s). Beyond that, the user's own Retry is
+ * the next attempt. Per-attempt timeouts and retry sleeps are both
+ * clipped to what is left of this budget. */
+export const RETRY_TOTAL_BUDGET_MS =
+  COLD_START_TIMEOUT_MS + FETCH_TIMEOUT_MS + MAX_RETRY_AFTER_MS

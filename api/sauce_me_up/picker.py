@@ -20,7 +20,11 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from fastapi import HTTPException
 
 from sauce_me_up.request_context import RequestIdLogFilter
-from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
+from sauce_me_up.upstream.errors import (
+    ResourceNotFoundError,
+    UpstreamBlocked,
+    UpstreamTransientError,
+)
 from sauce_me_up.upstream.models import GalleryDetail
 from sauce_me_up.upstream.pools import FeedMode
 
@@ -122,9 +126,10 @@ class SaucePicker:
         except TimeoutError:
             if flight.done():
                 raise  # the fetch's own TimeoutError, not our wait
-            raise RuntimeError(
+            raise UpstreamTransientError(
                 "Timed out waiting for the in-flight detail fetch "
-                f"for gallery {gallery_id}."
+                f"for gallery {gallery_id}.",
+                kind="deadline",
             ) from None
         except CancelledError:
             # The flight bookkeeping itself failed (the shared
@@ -249,24 +254,40 @@ class SaucePicker:
                     if self._metrics is not None:
                         self._metrics.pick_rerolled()
                     continue
-                except Exception as error:
-                    # Transient upstream failure. The search already
-                    # filtered language:english, so serve this
-                    # candidate unverified (page_count unknown)
-                    # instead of re-rolling: re-rolls cost more
-                    # upstream calls exactly when the upstream is
-                    # struggling, and end in a 502. An UpstreamBlocked
-                    # lands here deliberately too — the pool still
-                    # handed us a candidate, so serving it unverified
-                    # beats failing the pick (MD §2.2).
+                except (UpstreamBlocked, UpstreamTransientError) as error:
+                    # Classified transient detail failure
+                    # (Availability mode): the upstream is blocking
+                    # us, or the fetch hit its deadline, dropped the
+                    # connection, or 5xx'd through its retries. The
+                    # search already filtered language:english, so
+                    # serve this candidate unverified (page_count
+                    # unknown) instead of re-rolling: re-rolls cost
+                    # more upstream calls exactly when the upstream
+                    # is struggling, and end in a 502. An
+                    # UpstreamBlocked lands here deliberately too —
+                    # the pool still handed us a candidate, so
+                    # serving it unverified beats failing the pick
+                    # (MD §2.2).
+                    #
+                    # This branch IS the pick's
+                    # unverified_transient_detail_failure state: it
+                    # is reachable ONLY through the two typed classes
+                    # above, never through an unclassified error, and
+                    # it is counted per failure class so the
+                    # availability/correctness tradeoff stays
+                    # observable.
+                    failure_class = (
+                        "blocked" if isinstance(error, UpstreamBlocked) else error.kind
+                    )
                     logger.warning(
-                        "Detail fetch for gallery %s failed (%s); "
+                        "Detail fetch for gallery %s failed [%s] (%s); "
                         "serving without verification.",
                         gallery_id,
+                        failure_class,
                         error,
                     )
                     if self._metrics is not None:
-                        self._metrics.pick_fallback()
+                        self._metrics.pick_fallback(failure_class)
                     # NOTE: this path serves a candidate with NO
                     # detail. Any future tag blocklist or other
                     # safety filter must run BEFORE this path,
@@ -277,6 +298,21 @@ class SaucePicker:
                         GalleryDetail.empty(gallery_id),
                         deadline=deadline,
                     )
+                except Exception:
+                    # NOT a classified transient: a parse/shape
+                    # error, a programming error — anything the
+                    # transport did not deliberately type. Never
+                    # silently downgrade it to an unverified serve:
+                    # log it loudly and let it propagate. (The outer
+                    # handler releases this pick's reservations; the
+                    # failure surfaces as a 500 on /next and a
+                    # counted error in a batch.)
+                    logger.exception(
+                        "Unexpected detail failure for gallery %s; "
+                        "not serving unverified.",
+                        gallery_id,
+                    )
+                    raise
 
                 if detail.is_english is False:
                     if self._metrics is not None:

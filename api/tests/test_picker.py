@@ -8,14 +8,21 @@ from conftest import FakeClient, make_detail, make_picker
 from fastapi import HTTPException
 
 from sauce_me_up.config import Settings
+from sauce_me_up.metrics import Metrics
 from sauce_me_up.stores import RecentServedStore
-from sauce_me_up.upstream.errors import ResourceNotFoundError, UpstreamBlocked
+from sauce_me_up.upstream.errors import (
+    ResourceNotFoundError,
+    UpstreamBlocked,
+    UpstreamTransientError,
+)
 from sauce_me_up.upstream.http_client import JsonHttpClient
 from sauce_me_up.upstream.models import GallerySummary
 from sauce_me_up.upstream.pools import FeedMode, SearchPool
 
 NOT_FOUND = ResourceNotFoundError("gone")
-TRANSIENT = RuntimeError("upstream hiccup")
+# A CLASSIFIED transient (improvement plan C): the fallback serves
+# unverified only for the typed classes, so the fixture must be one.
+TRANSIENT = UpstreamTransientError("upstream hiccup", kind="transport")
 
 
 def test_happy_path_shape_and_remember():
@@ -469,8 +476,12 @@ def test_single_flight_waiter_deadline_stops_waiting_fetch_continues():
     assert client.entered.wait(timeout=5)
 
     started = time.monotonic()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as excinfo:
         picker._get_detail(7, deadline=time.monotonic() + 0.2)
+    # The wait timeout is a classified transient (kind="deadline"),
+    # so the pick layer may treat it as one (improvement plan C).
+    assert isinstance(excinfo.value, UpstreamTransientError)
+    assert excinfo.value.kind == "deadline"
     # The waiter gave up promptly; the owner's fetch is still gated.
     assert time.monotonic() - started < 2.0
     assert not results and not errors
@@ -564,6 +575,86 @@ class PoolBackedClient:
     def build_gallery_url(self, gallery):
         gallery_id = gallery.id if isinstance(gallery, GallerySummary) else gallery
         return f"https://nhentai.net/g/{gallery_id}/"
+
+
+# --- Improvement plan C: only CLASSIFIED transients fall back ------------
+# Availability mode, narrowed: the unverified serve is reachable only
+# through UpstreamBlocked / UpstreamTransientError. Anything else the
+# detail fetch raises — parse errors, shape errors, bugs — propagates
+# instead of being silently downgraded to a valid-looking gallery.
+
+
+def test_unclassified_detail_failure_propagates_and_releases():
+    metrics = Metrics()
+    recent = RecentServedStore()
+    client = FakeClient(
+        draws=[1],
+        details={
+            1: RuntimeError("The API returned data that could not be understood.")
+        },
+    )
+    picker = make_picker(client, metrics=metrics, recent=recent)
+    with pytest.raises(RuntimeError, match="could not be understood"):
+        picker.next()
+    assert 1 not in recent  # the failed pick released its reservation
+    c = metrics.snapshot()["counters"]
+    assert c["picks.fallback"] == 0  # and no fallback was counted
+
+
+def test_detail_shape_error_propagates_and_releases():
+    recent = RecentServedStore()
+    client = FakeClient(draws=[1], details={1: TypeError("tags must be an iterable")})
+    picker = make_picker(client, recent=recent)
+    with pytest.raises(TypeError):
+        picker.next()
+    assert 1 not in recent
+
+
+def test_http_5xx_detail_failure_serves_unverified_and_counts_its_class():
+    metrics = Metrics()
+    client = FakeClient(
+        draws=[1],
+        details={
+            1: UpstreamTransientError(
+                "Could not retrieve data from the API: HTTP 503",
+                kind="http_5xx",
+            )
+        },
+    )
+    picker = make_picker(client, metrics=metrics)
+    item = picker.next()
+    assert item.id == 1
+    assert item.page_count is None  # unverified serve
+    c = metrics.snapshot()["counters"]
+    assert c["picks.fallback"] == 1
+    assert c["picks.fallback.http_5xx"] == 1
+    assert c["picks.fallback.transport"] == 0
+
+
+def test_blocked_detail_fallback_counts_under_blocked():
+    metrics = Metrics()
+    client = FakeClient(draws=[1], details={1: UpstreamBlocked(5.0)})
+    picker = make_picker(client, metrics=metrics)
+    assert picker.next().id == 1
+    c = metrics.snapshot()["counters"]
+    assert c["picks.fallback"] == 1
+    assert c["picks.fallback.blocked"] == 1
+
+
+def test_batch_counts_an_unclassified_detail_failure_as_an_error():
+    # Driven through the detail path this time: gallery 2's detail
+    # raises a parse-class error, which next() lets propagate; the
+    # batch degrades it to a counted error and serves the rest.
+    client = FakeClient(
+        draws=[1, 2, 3],
+        details={
+            2: RuntimeError("The API returned data that could not be understood.")
+        },
+    )
+    picker = make_picker(client)
+    result = picker.batch(3)
+    assert result.errors == 1
+    assert sorted(item.id for item in result.items) == [1, 3]
 
 
 def test_restart_lifetimes_never_open_with_page_one(fake_transport, monkeypatch):
