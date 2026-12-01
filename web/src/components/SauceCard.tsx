@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useReducer,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -15,6 +16,67 @@ import { isStripImage } from "../lib/aspect"
 import { loadImageMeta } from "../lib/loadImageMeta"
 import { waitForImage } from "../lib/waitForImage"
 import PillButton, { PILL_BASE, PILL_LG } from "./ui/PillButton"
+
+// ---- Page-turn slide state ---------------------------------------
+// One discriminated union (F4) replaces the seven variables that
+// used to encode this machine — shown/under/animDir state, a
+// direction ref duplicated from pageIdx, the gate token, the
+// fallback timer. The phases are named, transitions live in this
+// one reducer, and invalid combinations (a slide direction with
+// no underlay, an underlay with no slide) are unrepresentable.
+type Slide =
+  | { phase: "settled"; src: string | null }
+  | {
+      phase: "gating"
+      outgoing: string | null
+      incoming: string
+      dir: 1 | -1
+      token: number
+    }
+  | { phase: "sliding"; outgoing: string | null; incoming: string; dir: 1 | -1 }
+
+type SlideAction =
+  | { type: "SETTLE"; src: string | null }
+  | {
+      type: "GATE"
+      outgoing: string | null
+      incoming: string
+      dir: 1 | -1
+      token: number
+    }
+  | { type: "COMMIT"; token: number }
+  | { type: "SLIDE_END" }
+
+function slideReducer(state: Slide, action: SlideAction): Slide {
+  switch (action.type) {
+    case "SETTLE":
+      // An ungated, unanimated swap (no turn direction): the new
+      // src is simply what is on screen.
+      return { phase: "settled", src: action.src }
+    case "GATE":
+      return {
+        phase: "gating",
+        outgoing: action.outgoing,
+        incoming: action.incoming,
+        dir: action.dir,
+        token: action.token,
+      }
+    case "COMMIT":
+      // Only the latest gate may commit: a superseded load that
+      // resolves late finds a different token (or a phase that has
+      // moved on) and is dropped here.
+      if (state.phase !== "gating" || state.token !== action.token) return state
+      return {
+        phase: "sliding",
+        outgoing: state.outgoing,
+        incoming: state.incoming,
+        dir: state.dir,
+      }
+    case "SLIDE_END":
+      if (state.phase !== "sliding") return state
+      return { phase: "settled", src: state.incoming }
+  }
+}
 
 type Props = {
   sauce: Sauce
@@ -88,77 +150,92 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
     void goToPage(delta)
   }
 
-  // Page-turn animation direction, derived from the pageIdx delta
-  // during render (the previous-value pattern — no effect lag).
-  // The direction arms the load gate below: when the incoming page
-  // is paintable and commits, its wrapper (keyed by shownSrc)
-  // remounts carrying the slide class for this direction, so the
-  // slide's first frame already has it. onAnimationEnd disarms, so
-  // a later src change that isn't a page turn can't replay a stale
-  // direction. The animation lives on the wrapper, never the img —
-  // the img's own transform belongs to the blur scale.
-  const prevPageIdxRef = useRef(pageIdx)
-  const pageDirRef = useRef<0 | 1 | -1>(0)
-  if (pageIdx !== prevPageIdxRef.current) {
-    pageDirRef.current = pageIdx > prevPageIdxRef.current ? 1 : -1
-    prevPageIdxRef.current = pageIdx
-  }
-
   // ---- Load-gated page display -----------------------------------
-  // `currentSrc` is the page the pager WANTS shown; `shownSrc` is
-  // the page actually on screen. A directed turn commits only once
-  // the incoming image is loaded + decoded (waitForImage): the old
-  // instant swap ran the whole 240 ms slide over an <img> that had
-  // not painted yet — on a phone the slide was invisible and the
-  // picture popped in after it ended. The outgoing page stays
-  // mounted underneath during the slide (underSrc), so the slide
-  // always moves a real picture over the old page, never over
-  // black. The wait resolves on error / after 3 s too, so a slow or
-  // broken image still commits — the old behaviour as a floor.
-  const [shownSrc, setShownSrc] = useState(currentSrc)
-  const [underSrc, setUnderSrc] = useState<string | null>(null)
-  // Direction of the slide currently on screen. State, not the ref
-  // above: it must arm exactly at the gated commit render — during
-  // the load wait the OLD wrapper must not pick up the class.
-  const [animDir, setAnimDir] = useState<0 | 1 | -1>(0)
+  // `currentSrc` is the page the pager WANTS shown; the slide state
+  // is the page actually on screen. A directed turn commits only
+  // once the incoming image is loaded + decoded (waitForImage): the
+  // old instant swap ran the whole 240 ms slide over an <img> that
+  // had not painted yet — on a phone the slide was invisible and
+  // the picture popped in after it ended. The outgoing page stays
+  // mounted underneath during the slide (the sliding phase's
+  // `outgoing`), so the slide always moves a real picture over the
+  // old page, never over black. The wait resolves on error / after
+  // 3 s too, so a slow or broken image still commits — the old
+  // behaviour as a floor.
+  //
+  // The slide direction is captured into the gating state at the
+  // moment the gate arms, so the incoming page's wrapper (keyed by
+  // shownSrc) remounts at the commit render already carrying the
+  // slide class for that direction — the slide's first frame has
+  // it, and during the load wait the OLD wrapper never picks it up.
+  // SLIDE_END disarms, so a later src change that isn't a page turn
+  // can't replay a stale direction. The animation lives on the
+  // wrapper, never the img — the img's own transform belongs to
+  // the blur scale.
+  const [slide, dispatchSlide] = useReducer(
+    slideReducer,
+    currentSrc,
+    (src): Slide => ({ phase: "settled", src }),
+  )
+  const shownSrc =
+    slide.phase === "gating"
+      ? slide.outgoing
+      : slide.phase === "sliding"
+        ? slide.incoming
+        : slide.src
+  const underSrc = slide.phase === "sliding" ? slide.outgoing : null
+  const animDir: 0 | 1 | -1 = slide.phase === "sliding" ? slide.dir : 0
+  // Bookkeeping, not state encoding: the latest gate's token (the
+  // staleness guard the reducer checks on COMMIT, and the fallback
+  // timer checks before dispatching) and the pageIdx the gate last
+  // saw (turn direction is the delta against it — pageIdx and
+  // currentSrc change in the same commit on a turn, so deriving
+  // the delta here, in the one effect that consumes it, replaces
+  // the old render-phase ref write).
   const gateTokenRef = useRef(0)
+  const gatePageIdxRef = useRef(pageIdx)
   const underTimerRef = useRef<number | undefined>(undefined)
 
   useEffect(() => () => window.clearTimeout(underTimerRef.current), [])
 
   useEffect(() => {
+    const prevPageIdx = gatePageIdxRef.current
+    gatePageIdxRef.current = pageIdx
     if (currentSrc === shownSrc) return
     // No direction (e.g. the page-list load swapping firstImageUrl
     // for pages[0], whose CDN host string can differ): swap at
     // once, ungated and unanimated, exactly as before the gate.
-    if (!currentSrc || pageDirRef.current === 0) {
-      setShownSrc(currentSrc)
+    const dir: 0 | 1 | -1 =
+      pageIdx === prevPageIdx ? 0 : pageIdx > prevPageIdx ? 1 : -1
+    if (!currentSrc || dir === 0) {
+      dispatchSlide({ type: "SETTLE", src: currentSrc })
       return
     }
     // Directed turn: hold the current page until the target is
     // paintable. Latest-target-wins — a superseded load that
-    // resolves late commits nothing. (shownSrc is read here for
-    // the outgoing page but is deliberately not a dependency: the
-    // gate re-arms on target changes only.)
+    // resolves late commits nothing (the reducer drops its COMMIT
+    // on the token check).
     const token = ++gateTokenRef.current
-    const outgoing = shownSrc
-    const dir = pageDirRef.current
+    dispatchSlide({
+      type: "GATE",
+      outgoing: shownSrc,
+      incoming: currentSrc,
+      dir,
+      token,
+    })
     let cancelled = false
     const commit = () => {
-      if (cancelled || token !== gateTokenRef.current) return
+      if (cancelled) return
       window.clearTimeout(underTimerRef.current)
-      setUnderSrc(outgoing)
-      setAnimDir(dir)
-      setShownSrc(currentSrc)
+      dispatchSlide({ type: "COMMIT", token })
       // Fallback underlay clear: animationend does not fire when
       // the animation is disabled (prefers-reduced-motion), so the
       // underlay must not depend on it. 400 ms outlasts the longest
-      // slide (300 ms on small screens).
+      // slide (300 ms on small screens). Token-guarded, so a newer
+      // turn's slide is never ended by an older turn's timer.
       underTimerRef.current = window.setTimeout(() => {
         if (token !== gateTokenRef.current) return
-        pageDirRef.current = 0
-        setAnimDir(0)
-        setUnderSrc(null)
+        dispatchSlide({ type: "SLIDE_END" })
       }, 400)
     }
     // waitForImage resolves on load, error, and timeout alike; the
@@ -168,13 +245,11 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
     return () => {
       cancelled = true
     }
-  }, [currentSrc])
+  }, [currentSrc, shownSrc, pageIdx])
 
   const onSlideEnd = () => {
-    pageDirRef.current = 0
-    setAnimDir(0)
     window.clearTimeout(underTimerRef.current)
-    setUnderSrc(null)
+    dispatchSlide({ type: "SLIDE_END" })
   }
 
   // ---- Image error state ------------------------------------------
@@ -213,9 +288,8 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
   // an in-card scroller instead — see the render branch below.
   // Classification is per shown page: mixed galleries flip modes
   // as the user pages. The meta is reset DURING RENDER when the
-  // src changes (the previous-value pattern, like pageDirRef
-  // above) so a stale aspect never classifies the next page, not
-  // even for one frame.
+  // src changes (the previous-value pattern) so a stale aspect
+  // never classifies the next page, not even for one frame.
   const [shownMeta, setShownMeta] = useState<{ width: number; height: number } | null>(null)
   const [metaSrc, setMetaSrc] = useState(shownSrc)
   if (metaSrc !== shownSrc) {

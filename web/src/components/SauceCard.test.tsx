@@ -510,6 +510,29 @@ describe("SauceCard page-turn animation (load-gated)", () => {
     expect(shownImg(container).getAttribute("src")).toBe(pages[1])
   })
 
+  it("retrying mid-slide disarms the slide: no underlay, no animation class", async () => {
+    const { container } = renderCard(longTitle)
+    activate()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Next page" }))
+    })
+    // Page 2 committed and is sliding over page 1.
+    expect(imgs(container)).toHaveLength(2)
+    expect(shownWrapper(container).className).toContain("page-anim-next")
+
+    // The incoming page fails to load; Retry must clear the slide
+    // machinery too (retryImage's disarm step), not just remount
+    // the img: no underlay survives and no slide class replays on
+    // the fresh element.
+    fireEvent.error(shownImg(container))
+    expect(screen.getByText("This page didn't load.")).not.toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading this page" }))
+    expect(imgs(container)).toHaveLength(1)
+    expect(shownImg(container).getAttribute("src")).toBe(pages[1])
+    expect(shownWrapper(container).className).not.toContain("page-anim-")
+  })
+
   it("removes the underlay on the fallback timeout when no animationend fires", async () => {
     vi.useFakeTimers()
     try {
