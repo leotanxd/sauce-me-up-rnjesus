@@ -441,6 +441,65 @@ def _draw_into(pool, served, errors, deadline=None):
         errors.append(error)
 
 
+# --- B1: the refill mark can never stick ----------------------------------
+# The mark is cleared in a finally in the background body, and a
+# failed thread start hands it back in next(): a mode whose refill
+# machinery fails must keep serving (a later draw refills
+# synchronously), never strand every later draw on the condition
+# until the process restarts.
+
+
+def test_background_refill_clears_its_mark_on_a_base_exception(monkeypatch):
+    pool = SearchPool(
+        StubHttp(lambda url, number: search_payload([1], num_pages=1)),
+        low_water_mark=0,
+    )
+    state = pool._states[FeedMode.RANDOM]
+    state.refilling = True
+
+    def explode(mode, deadline=None):
+        # A BaseException escapes _background_refill's except
+        # Exception warning path entirely — the finally must still
+        # clear the mark.
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pool, "_fetch_page", explode)
+    with pytest.raises(KeyboardInterrupt):
+        pool._background_refill(FeedMode.RANDOM)
+    assert state.refilling is False
+
+
+def test_failed_refill_thread_start_hands_the_mark_back(monkeypatch):
+    stub = StubHttp(
+        lambda url, number: search_payload(
+            [number * 100 + i for i in range(1, 5)], num_pages=1
+        )
+    )
+    pool = SearchPool(stub, low_water_mark=3)
+
+    class ExplodingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("sauce_me_up.upstream.pools.threading.Thread", ExplodingThread)
+    pool.next()  # sync refill (call 1): 3 left, not below the mark
+    item = pool.next()  # 2 left: a background start is attempted...
+    assert item.id in range(101, 105)  # ...and the draw still served
+    state = pool._states[FeedMode.RANDOM]
+    assert state.refilling is False  # the mark was handed back
+
+    monkeypatch.undo()
+    pool.next()  # drain page 1 (this draw restarts a real refill)
+    pool.next()
+    # Pool empty and unmarked: this draw is served from the refilled
+    # page rather than waiting out a deadline on a mark nobody will
+    # clear — the mode recovered.
+    assert pool.next().id in range(201, 205)
+
+
 def test_batch_stays_within_its_budget_while_a_refill_is_blocked():
     # Composition check: pool waits are bounded by pick deadlines, so
     # a batch whose refill never lands returns its 502 inside the

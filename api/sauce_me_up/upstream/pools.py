@@ -194,7 +194,12 @@ class SearchPool:
         """Daemon-thread body: top up one mode's pool off the draw path.
 
         Failure is not fatal — the pool keeps serving what it has and
-        the next empty draw refills synchronously, as before.
+        the next empty draw refills synchronously, as before. The
+        refill mark is cleared in a finally (B1): however the fetch
+        ends — success, a caught Exception, or a BaseException that
+        kills this thread — the mode must never be left marked
+        "refilling" with nobody refilling, which would strand every
+        later draw on the condition until restart.
         """
         state = self._states[mode]
         page = None
@@ -208,12 +213,13 @@ class SearchPool:
                 "it will refill on demand instead.",
                 mode.value,
             )
-        with state.condition:
-            if page:
-                state.pool.extend(page)
-                random.shuffle(state.pool)
-            state.refilling = False
-            state.condition.notify_all()
+        finally:
+            with state.condition:
+                if page:
+                    state.pool.extend(page)
+                    random.shuffle(state.pool)
+                state.refilling = False
+                state.condition.notify_all()
 
     def next(
         self, mode: FeedMode = FeedMode.RANDOM, deadline: float | None = None
@@ -271,9 +277,29 @@ class SearchPool:
             # log lines carry that request's ID (Package 4); the
             # refill itself is unaffected by the context copy.
             context = contextvars.copy_context()
-            threading.Thread(
+            thread = threading.Thread(
                 target=lambda: context.run(self._background_refill, mode),
                 name=f"searchpool-refill-{mode.value}",
                 daemon=True,
-            ).start()
+            )
+            try:
+                thread.start()
+            except BaseException:
+                # The refill will never run (thread creation itself
+                # failed — resource exhaustion, exactly the load
+                # this code exists for). Hand the mark back (B1) so
+                # the mode is not stuck "refilling" forever: the
+                # next empty draw refills synchronously instead. The
+                # draw itself already succeeded, and a background
+                # top-up is best-effort by design, so the item is
+                # still served — the failure is logged, not raised.
+                logger.warning(
+                    "Could not start the background refill thread "
+                    "for the %s search pool; it will refill on "
+                    "demand instead.",
+                    mode.value,
+                )
+                with state.condition:
+                    state.refilling = False
+                    state.condition.notify_all()
         return item
