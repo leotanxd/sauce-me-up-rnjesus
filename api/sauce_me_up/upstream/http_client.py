@@ -167,7 +167,10 @@ class JsonHttpClient:
     # NOT interrupted — it is honouring backoff sleeps itself for
     # retryable (5xx/network) failures. New calls are the storm risk,
     # so new calls are what fail fast, as UpstreamBlocked carrying
-    # the remaining window as its retry_after.
+    # the remaining window as its retry_after. A successful response
+    # clears the window early (see _clear_cooldown): the only calls
+    # that can succeed during a window are ones already in flight
+    # when it was set, and their success is the recovery signal.
 
     def _set_cooldown(self, seconds: float) -> None:
         with self._state_lock:
@@ -179,6 +182,19 @@ class JsonHttpClient:
             # activation; a 429 landing inside an already-longer
             # window adds nothing new to know.
             self._metrics.cooldown_activated()
+
+    def _clear_cooldown(self) -> None:
+        """Expire any active cooldown (B4 partial).
+
+        Called on every successful (200) response: the upstream has
+        demonstrably answered, so keeping new calls fail-fast for
+        the rest of the window would punish a recovered upstream.
+        Only calls already inside their retry loop when the window
+        was set can reach a 200 during it — exactly the calls whose
+        success means the storm has passed.
+        """
+        with self._state_lock:
+            self._cooldown_until = 0.0
 
     def _check_cooldown(self) -> None:
         with self._state_lock:
@@ -377,6 +393,9 @@ class JsonHttpClient:
                         "The API returned data that could not be understood."
                     ) from error
                 self.last_success_at = time.time()
+                # A success is the recovery signal: end any cooldown
+                # a concurrent call's 429/403 opened (B4 partial).
+                self._clear_cooldown()
                 return payload
 
             if status_code == 404:

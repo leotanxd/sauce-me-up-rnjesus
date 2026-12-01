@@ -372,6 +372,34 @@ def test_gzipped_upstream_body_is_decoded(monkeypatch):
     assert JsonHttpClient().get_json(URL) == {"ok": True}
 
 
+# --- B4 (partial): a success clears the shared cooldown --------------------
+
+
+def test_successful_in_flight_call_clears_the_cooldown(fake_transport, monkeypatch):
+    # A call already inside its retry loop when a concurrent 429
+    # sets the cooldown is NOT interrupted by the window; when that
+    # call succeeds, the success is the recovery signal and clears
+    # the window early — new calls must not keep fail-fasting
+    # against an upstream that has demonstrably recovered.
+    clock = _FakeClock()
+    client = JsonHttpClient(clock=clock)
+    client._set_cooldown(300.0)  # as a concurrent call's 429 would
+    assert client.cooldown_until() is not None
+
+    # Simulate the in-flight call: it passed the entry check before
+    # the window was set, so the check is bypassed for it alone.
+    monkeypatch.setattr(client, "_check_cooldown", lambda: None)
+    fake_transport.push_json({"ok": True})
+    assert client.get_json(URL) == {"ok": True}
+    assert client.cooldown_until() is None  # cleared by the success
+
+    # New calls flow again immediately — no window left to wait out.
+    monkeypatch.undo()
+    fake_transport.push_json({"ok": True})
+    assert client.get_json(URL) == {"ok": True}
+    assert len(fake_transport.calls) == 2
+
+
 # --- B3: transient kinds are an enum, not free strings ---------------------
 
 
