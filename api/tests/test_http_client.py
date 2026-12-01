@@ -10,6 +10,7 @@ import pytest
 
 from sauce_me_up.upstream.errors import (
     ResourceNotFoundError,
+    TransientKind,
     UpstreamBlocked,
     UpstreamTransientError,
 )
@@ -369,3 +370,40 @@ def test_gzipped_upstream_body_is_decoded(monkeypatch):
 
     _stub_wire(monkeypatch, responder)
     assert JsonHttpClient().get_json(URL) == {"ok": True}
+
+
+# --- B3: transient kinds are an enum, not free strings ---------------------
+
+
+def test_transient_kind_is_coerced_to_the_enum_and_validated():
+    # A plain string of the right value lands as the member (the
+    # StrEnum value IS the metrics label); an unknown class — a
+    # typo — now raises at classification time instead of silently
+    # dropping its per-class metrics counter downstream.
+    error = UpstreamTransientError("boom", kind="transport")
+    assert error.kind is TransientKind.TRANSPORT
+    assert error.kind == "transport"
+    with pytest.raises(ValueError):
+        UpstreamTransientError("boom", kind="transprot")
+
+
+def test_classified_failures_carry_enum_kinds(fake_transport):
+    # The three classification sites in get_json produce members.
+    # (Budget disabled: these scenarios spend 7 attempts on one
+    # client, past the default burst.)
+    client = JsonHttpClient(budget_rate_per_minute=None)
+    for _ in range(3):  # a 5xx that survives its retries
+        fake_transport.push_http(500)
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL)
+    assert excinfo.value.kind is TransientKind.HTTP_5XX
+
+    for _ in range(3):  # a transport failure that survives retries
+        fake_transport.push_url_error()
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL)
+    assert excinfo.value.kind is TransientKind.TRANSPORT
+
+    with pytest.raises(UpstreamTransientError) as excinfo:
+        client.get_json(URL, deadline=time.monotonic() - 1)  # already past
+    assert excinfo.value.kind is TransientKind.DEADLINE

@@ -25,6 +25,7 @@ from sauce_me_up.routes.sauce import create_sauce_router
 from sauce_me_up.upstream.client import NhentaiClient
 from sauce_me_up.upstream.errors import (
     ResourceNotFoundError,
+    TransientKind,
     UpstreamBlocked,
     UpstreamTransientError,
 )
@@ -259,6 +260,21 @@ def test_pick_outcomes_reroll_fallback_and_error():
     with pytest.raises(HTTPException):
         picker3.next()
     assert counters(metrics3)["picks.error"] == 1
+
+
+def test_every_transient_kind_has_a_fallback_counter():
+    # B3: FALLBACK_CLASSES derives from TransientKind, so every
+    # kind a pick can fall back with is counted per class from
+    # boot, and the per-class counters sum to the fallback total —
+    # the silent divergence (total without a matching class) is
+    # unrepresentable now.
+    metrics = Metrics()
+    for kind in TransientKind:
+        metrics.pick_fallback(kind)
+    c = counters(metrics)
+    assert c["picks.fallback"] == len(TransientKind)
+    for kind in TransientKind:
+        assert c[f"picks.fallback.{kind.value}"] == 1
 
 
 def test_fallback_serve_is_counted():

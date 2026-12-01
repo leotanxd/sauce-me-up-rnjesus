@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from sauce_me_up.request_context import RequestIdLogFilter
 from sauce_me_up.upstream.errors import (
     ResourceNotFoundError,
+    TransientKind,
     UpstreamBlocked,
     UpstreamTransientError,
 )
@@ -137,7 +138,7 @@ class SaucePicker:
             raise UpstreamTransientError(
                 "Timed out waiting for the in-flight detail fetch "
                 f"for gallery {gallery_id}.",
-                kind="deadline",
+                kind=TransientKind.DEADLINE,
             ) from None
         except CancelledError:
             # The flight bookkeeping itself failed (the shared

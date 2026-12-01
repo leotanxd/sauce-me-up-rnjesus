@@ -18,6 +18,8 @@ instrumentation site simply skips counting.
 import threading
 import time
 
+from sauce_me_up.upstream.errors import TransientKind
+
 # Upstream endpoint classes: the only upstream URLs are search,
 # gallery detail, and the CDN config; anything else is "other".
 ENDPOINT_CLASSES = ("search", "detail", "cdn", "other")
@@ -31,7 +33,10 @@ POOL_MODES = ("random", "popular")
 # mode): the upstream blocked us, or an UpstreamTransientError kind.
 # A fixed tuple — the per-class fallback counters below are the only
 # label the fallback metric ever takes, so cardinality stays at 4.
-FALLBACK_CLASSES = ("blocked", "deadline", "transport", "http_5xx")
+# The kind labels are DERIVED from TransientKind (B3): the enum is
+# the single source, so a class metrics cannot count cannot be
+# raised, and every raisable kind has a counter from boot.
+FALLBACK_CLASSES = ("blocked", *(kind.value for kind in TransientKind))
 
 # Duration bucket bounds (seconds), shared by the batch and pick
 # summaries. A duration lands in exactly one bucket: the first
@@ -172,11 +177,14 @@ class Metrics:
     def pick_rerolled(self) -> None:
         self._incr("picks.rerolled")
 
-    def pick_fallback(self, failure_class: str) -> None:
+    def pick_fallback(self, failure_class: str | TransientKind) -> None:
         """An unverified serve, counted in the total AND under its
         classified transient failure class (FALLBACK_CLASSES only —
         an unknown class counts in the total alone, keeping the
-        snapshot's key set fixed)."""
+        snapshot's key set fixed). Callers pass "blocked" or a
+        TransientKind; since B3 the kind is an enum whose values are
+        exactly the non-"blocked" classes, so every typed transient
+        failure lands in its per-class counter."""
         self._incr("picks.fallback")
         if failure_class in FALLBACK_CLASSES:
             self._incr(f"picks.fallback.{failure_class}")

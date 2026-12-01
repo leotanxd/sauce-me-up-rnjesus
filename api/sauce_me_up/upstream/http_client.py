@@ -48,6 +48,7 @@ import httpx
 from sauce_me_up.request_context import RequestIdLogFilter
 from sauce_me_up.upstream.errors import (
     ResourceNotFoundError,
+    TransientKind,
     UpstreamBlocked,
     UpstreamTransientError,
 )
@@ -310,7 +311,7 @@ class JsonHttpClient:
             left = remaining()
             if left is not None and delay > left:
                 raise UpstreamTransientError(
-                    "Upstream request deadline exceeded.", kind="deadline"
+                    "Upstream request deadline exceeded.", kind=TransientKind.DEADLINE
                 )
             time.sleep(delay)
 
@@ -322,7 +323,7 @@ class JsonHttpClient:
             left = remaining()
             if left is not None and left <= 0:
                 raise UpstreamTransientError(
-                    "Upstream request deadline exceeded.", kind="deadline"
+                    "Upstream request deadline exceeded.", kind=TransientKind.DEADLINE
                 )
             # Every attempt spends a real upstream request, so every
             # attempt spends a budget token; the bucket waits for a
@@ -357,7 +358,8 @@ class JsonHttpClient:
                     continue
 
                 raise UpstreamTransientError(
-                    f"Could not connect to the API: {error}", kind="transport"
+                    f"Could not connect to the API: {error}",
+                    kind=TransientKind.TRANSPORT,
                 ) from error
 
             status_code = response.status_code
@@ -441,7 +443,7 @@ class JsonHttpClient:
             if 500 <= status_code < 600:
                 raise UpstreamTransientError(
                     f"Could not retrieve data from the API: HTTP {status_code}",
-                    kind="http_5xx",
+                    kind=TransientKind.HTTP_5XX,
                 )
             raise RuntimeError(
                 f"Could not retrieve data from the API: HTTP {status_code}"
