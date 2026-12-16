@@ -118,9 +118,6 @@ the built frontend as one service.
   `useImageZoom`, `useUiZoom`); components are layout only.
 - **`src/shared/`** — API types, constants, and validation shared by
   client and server.
-- **`api/`** — the former Python implementation, retained only as a
-  parity oracle until independent QA passes. It is not used by the
-  TypeScript server, Dockerfile, or E2E stub.
 
 Project layout:
 
@@ -130,7 +127,6 @@ src/server/   Node/TypeScript API + upstream client + CLI
 src/shared/   Shared API contracts
 tests/        Server/shared Vitest suites and fixtures
 e2e/          Playwright suite + TypeScript stub upstream
-api/          Python parity oracle (temporary)
 docs/         Deployment walkthrough (DEPLOY.md)
 Dockerfile    Single-service Node image
 ```
@@ -157,9 +153,7 @@ npm run build        # production client + server bundles
 npm run e2e          # Playwright against the TypeScript stub
 ```
 
-CI runs the TypeScript gates and Playwright E2E on Node 24. While the
-Python oracle remains, CI also runs its pytest/ruff/mypy gates so
-parity regressions are visible before the oracle is removed.
+CI runs the TypeScript gates and Playwright E2E on Node 24.
 
 ## Deployment
 

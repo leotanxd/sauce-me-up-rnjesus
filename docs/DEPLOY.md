@@ -72,14 +72,13 @@ security releases:
 ```bash
 # Prints the current manifest-list digest for a tag:
 curl -s "https://hub.docker.com/v2/repositories/library/node/tags/24-slim" \
-  | python3 -c "import json,sys; print(json.load(sys.stdin)['digest'])"
+  | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).digest))"
 ```
 
 Paste the new digest into the `FROM` line, rebuild, and run the test
 suites before pushing — a digest bump is a dependency change like
 any other. Node dependencies are frozen in the root
 `package-lock.json`; regenerate it with npm, never hand-edit it.
-The retained Python oracle under `api/` is excluded from the image.
 
 ## Option B — the same Docker image anywhere else
 

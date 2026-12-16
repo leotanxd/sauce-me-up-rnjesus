@@ -1,9 +1,13 @@
-/** Extended parity benchmark: Python stub vs TypeScript stub.
+/** Extended benchmark: TypeScript stub, comparable to saved baselines.
  *
  * Methodology v2 (Leo-approved fair gate, 2026-12-16;
- * plan-concurrent-tail-and-optimization.md §5-6): both profiles
- * serve the same built dist/client with the same generative stub
- * catalogue on alternate loopback ports. GATING: sequential /
+ * plan-concurrent-tail-and-optimization.md §5-6): the TypeScript
+ * stub serves the built dist/client with the generative stub
+ * catalogue on alternate loopback ports. The Python oracle was
+ * deleted after the quiet-VM gate PASS; `--compare` still judges a
+ * new TypeScript artifact against a saved baseline artifact (e.g.
+ * the historical Python one) under the same fair gate.
+ * GATING: sequential /
  * startup / first-card pooled ratio <=1.10 or small-delta rule;
  * open-loop fixed-rate p50/p95 ratio <=1.10 with achieved rate
  * >=98%; saturation rate TypeScript >= Python (health, static JS);
@@ -14,10 +18,9 @@
  * pick workloads restart the stub each round.
  *
  * Usage:
- *   npm run bench:extended                 # both profiles, ABBA
- *   npm run bench:extended -- --profile typescript-stub --label x
- *   npm run bench:extended -- --compare <python.json> <ts.json>
- * Prerequisites: npm run build; wrapper .venv for the Python stub.
+ *   npm run bench:extended -- --label x    # TypeScript stub artifact
+ *   npm run bench:extended -- --compare <baseline.json> <ts.json>
+ * Prerequisites: npm run build.
  * Never touches 5173/18001/18002 or Render.
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -29,6 +32,8 @@ import os from "node:os";
 import path from "node:path";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 
+// "python-stub" remains only as the profile label of saved
+// baseline artifacts read by --compare; it can no longer run.
 type Profile = "python-stub" | "typescript-stub";
 
 const REPO = process.cwd();
@@ -153,23 +158,20 @@ class Stub {
       E2E_IMG_PORT: String(this.imgPort),
       E2E_FAIL_SEARCH: "0",
       FRONTEND_DIST: path.join(REPO, "dist", "client"),
-      PYTHONDONTWRITEBYTECODE: "1",
     };
     const started = performance.now();
-    this.child =
-      this.profile === "python-stub"
-        ? spawn(path.join(WRAPPER, ".venv", "bin", "python"), ["e2e/stub-server.py"], {
-            cwd: REPO,
-            env,
-            detached: true,
-            stdio: "ignore",
-          })
-        : spawn("node", ["dist/stub-server.mjs"], {
-            cwd: REPO,
-            env,
-            detached: true,
-            stdio: "ignore",
-          });
+    if (this.profile !== "typescript-stub") {
+      throw new Error(
+        `profile ${this.profile} was deleted with the Python oracle; ` +
+          "use --compare against a saved baseline artifact instead",
+      );
+    }
+    this.child = spawn("node", ["dist/stub-server.mjs"], {
+      cwd: REPO,
+      env,
+      detached: true,
+      stdio: "ignore",
+    });
     for (;;) {
       try {
         const res = await fetch(`${this.base}/api/health`);
@@ -1247,103 +1249,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Both profiles, ABBA interleaved.
-  const artifacts: Record<Profile, Artifact> = {
-    "python-stub": newArtifact("python-stub", label, rounds),
-    "typescript-stub": newArtifact("typescript-stub", label, rounds),
-  };
-  const stubs: Record<Profile, Stub> = {
-    "python-stub": new Stub("python-stub"),
-    "typescript-stub": new Stub("typescript-stub"),
-  };
-  const profiles: Profile[] = ["python-stub", "typescript-stub"];
-  try {
-    // Startup in ABBA blocks of 5.
-    const startup: Record<Profile, Sample[][]> = {
-      "python-stub": [[], [], []],
-      "typescript-stub": [[], [], []],
-    };
-    for (let block = 0; block < 3; block += 1) {
-      const order = block % 2 === 0 ? profiles : [...profiles].reverse();
-      for (const current of order) {
-        for (let i = 0; i < 5; i += 1) {
-          const ms = await stubs[current].start();
-          startup[current][block].push({ ms, status: 200, bytes: 0 });
-          await stubs[current].stop();
-        }
-      }
-    }
-    for (const current of profiles) {
-      artifacts[current].metrics.startup = { rounds: startup[current] };
-      await stubs[current].start();
-      await timedRequest(stubs[current].base, "/api/health");
-      artifacts[current].rssKiB = stubs[current].rssKiB();
-    }
-    for (let round = 0; round < rounds; round += 1) {
-      const order = round % 2 === 0 ? profiles : [...profiles].reverse();
-      for (const current of order) {
-        await runSequentialRound(stubs[current], artifacts[current], round, rounds);
-      }
-    }
-    for (let block = 0; block < 3; block += 1) {
-      const order = block % 2 === 0 ? profiles : [...profiles].reverse();
-      for (const current of order) {
-        await runOpenLoopRound(stubs[current], artifacts[current], block);
-      }
-    }
-    for (const current of profiles) {
-      await runSaturation(stubs[current], artifacts[current]);
-    }
-    for (let round = 0; round < rounds; round += 1) {
-      const order = round % 2 === 0 ? [...profiles].reverse() : profiles;
-      for (const current of order) {
-        await runConcurrentRound(stubs[current], artifacts[current], round, rounds);
-      }
-    }
-    // Frontend in ABBA blocks of 5 runs per scenario.
-    for (const scenario of ["desktop", "mobile"] as const) {
-      for (let block = 0; block < 5; block += 1) {
-        const order = block % 2 === 0 ? profiles : [...profiles].reverse();
-        for (const current of order) {
-          await stubs[current].restart();
-          await runFrontend(
-            stubs[current],
-            artifacts[current],
-            5,
-            [scenario],
-            block === 0 ? 2 : 0,
-          );
-        }
-      }
-    }
-  } finally {
-    for (const current of profiles) await stubs[current].stop();
-  }
-  const files: Record<string, string> = {};
-  for (const current of profiles) {
-    files[current] = writeArtifact(artifacts[current], null);
-    console.log(`${current}: ${files[current]} errors=${artifacts[current].errors.length}`);
-  }
-  const comparison = compareArtifacts(
-    artifacts["python-stub"],
-    artifacts["typescript-stub"],
-  );
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "Z");
-  const comparisonFile = path.join(
-    BENCH_DIR,
-    `${stamp}-${label}-comparison.json`,
-  );
-  writeFileSync(comparisonFile, `${JSON.stringify(comparison, null, 2)}\n`);
-  console.log(`comparison: ${comparisonFile} overall=${comparison.overall}`);
-  for (const [key, value] of Object.entries(comparison.metrics)) {
-    const metric = value as { judgement: string; p95?: { pooledRatio: number } };
-    console.log(
-      `  ${key}: ${metric.judgement} p95ratio=${metric.p95?.pooledRatio?.toFixed(3) ?? "n/a"}`,
-    );
-  }
-  if (comparison.overall === "fail" || artifacts["python-stub"].errors.length || artifacts["typescript-stub"].errors.length) {
-    process.exitCode = 1;
-  }
+  // TypeScript stub only (Python oracle deleted after gate PASS).
+  // Judge against a saved baseline with --compare.
+  const artifact = await runProfile("typescript-stub", label, rounds);
+  const file = writeArtifact(artifact, argValue("--out"));
+  console.log(`typescript-stub: ${file} errors=${artifact.errors.length}`);
+  if (artifact.errors.length) process.exitCode = 1;
 }
 
 await main();
