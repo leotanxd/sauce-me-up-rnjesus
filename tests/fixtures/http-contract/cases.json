@@ -1,0 +1,219 @@
+{
+  "cases": [
+    {
+      "bodyKeys": [
+        "status",
+        "upstream"
+      ],
+      "method": "GET",
+      "name": "health",
+      "path": "/api/health",
+      "status": 200
+    },
+    {
+      "bodyKeys": [
+        "uptimeSeconds",
+        "counters",
+        "batchDurationSeconds",
+        "pickDurationSeconds"
+      ],
+      "method": "GET",
+      "name": "metrics",
+      "path": "/api/metrics",
+      "status": 200
+    },
+    {
+      "bodyKeys": [
+        "id",
+        "title",
+        "url",
+        "firstImageUrl",
+        "pageCount"
+      ],
+      "method": "GET",
+      "name": "next",
+      "path": "/api/sauce/next?mode=random",
+      "status": 200
+    },
+    {
+      "bodyKeys": [
+        "items",
+        "errors"
+      ],
+      "method": "GET",
+      "name": "batch",
+      "path": "/api/sauce/batch?n=5&mode=random",
+      "status": 200
+    },
+    {
+      "bodyKeys": [
+        "id",
+        "count",
+        "images"
+      ],
+      "method": "GET",
+      "name": "pages",
+      "path": "/api/sauce/101/pages",
+      "status": 200
+    },
+    {
+      "detailType": "enum",
+      "method": "GET",
+      "name": "invalid-mode",
+      "path": "/api/sauce/next?mode=nope",
+      "status": 422
+    },
+    {
+      "detailType": "greater_than_equal",
+      "method": "GET",
+      "name": "invalid-n-low",
+      "path": "/api/sauce/batch?n=0",
+      "status": 422
+    },
+    {
+      "detailType": "less_than_equal",
+      "method": "GET",
+      "name": "invalid-n-high",
+      "path": "/api/sauce/batch?n=11",
+      "status": 422
+    },
+    {
+      "detailType": "int_parsing",
+      "method": "GET",
+      "name": "invalid-id",
+      "path": "/api/sauce/abc/pages",
+      "status": 422
+    },
+    {
+      "body": {
+        "detail": "Not found."
+      },
+      "method": "POST",
+      "name": "api-404",
+      "path": "/api/nope",
+      "status": 404
+    },
+    {
+      "body": {
+        "detail": "The service is busy. Please retry shortly."
+      },
+      "headers": {
+        "Retry-After": "3"
+      },
+      "name": "capacity-503",
+      "status": 503
+    },
+    {
+      "bodyText": "OK",
+      "method": "OPTIONS",
+      "name": "cors-preflight",
+      "path": "/api/health",
+      "status": 200
+    },
+    {
+      "headers": {
+        "Cache-Control": "no-cache"
+      },
+      "method": "GET",
+      "name": "static-index",
+      "path": "/",
+      "status": 200
+    },
+    {
+      "headers": {
+        "Cache-Control": "public, max-age=31536000, immutable"
+      },
+      "method": "GET",
+      "name": "static-asset",
+      "path": "/assets/app-abc.js",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "name": "static-range",
+      "path": "/loading-girl-v1.mp4",
+      "status": 206
+    },
+    {
+      "body": {
+        "detail": "Not Found"
+      },
+      "method": "GET",
+      "name": "static-unknown",
+      "path": "/nope",
+      "status": 404
+    },
+    {
+      "name": "static-conditional-weak",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "If-None-Match": "W/$etag"
+      },
+      "status": 304
+    },
+    {
+      "name": "static-conditional-list",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "If-None-Match": "\"other\", $etag"
+      },
+      "status": 304
+    },
+    {
+      "name": "static-conditional-star",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "If-None-Match": "*"
+      },
+      "status": 304
+    },
+    {
+      "name": "static-multi-range",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "Range": "bytes=0-9,20-29"
+      },
+      "status": 206,
+      "headers": {
+        "Content-Type": "multipart/byteranges; boundary=<26 hex>"
+      }
+    },
+    {
+      "name": "static-range-malformed",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "Range": "items=0-9"
+      },
+      "status": 400,
+      "bodyText": "Only support bytes range"
+    },
+    {
+      "name": "static-range-unsatisfiable",
+      "method": "GET",
+      "path": "/assets/app-abc.js",
+      "requestHeaders": {
+        "Range": "bytes=999999-"
+      },
+      "status": 416,
+      "headers": {
+        "Content-Range": "bytes */<size>"
+      }
+    },
+    {
+      "name": "static-symlink-escape",
+      "method": "GET",
+      "path": "/linked.txt",
+      "status": 404,
+      "body": {
+        "detail": "Not Found"
+      },
+      "note": "programmatic temp-tree test in tests/server/static-files.test.ts"
+    }
+  ],
+  "source": "Python FastAPI oracle probed 2026-12-16"
+}
