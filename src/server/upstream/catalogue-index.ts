@@ -13,7 +13,8 @@
  * CATALOGUE_INDEX_ENABLED=0 (pure legacy behaviour).
  */
 
-import type { FeedMode } from "../../shared/api-types.js";
+import type { FeedMode, PopularWindow } from "../../shared/api-types.js";
+import { titleKeys } from "../../shared/title-key.js";
 import { consoleLogger, type Logger } from "../http/request-context.js";
 import type { Metrics } from "../metrics.js";
 import { monotonicSeconds, type Clock } from "../stores.js";
@@ -28,9 +29,26 @@ export interface IndexEntry extends GallerySummary {
   mediaId: string | null;
   fetchedAt: number; // monotonic seconds
   source: FeedMode;
-  /** Rank within popular-week (popular index only). */
+  /** Popular window this entry was sampled from (popular only). */
+  window?: PopularWindow;
+  /** Rank within its popular window (popular index only). */
   rank?: number;
+  /** Precomputed title dedupe keys (feed quality). */
+  coreKey: string | null;
+  groupKey: string | null;
+  dedupeKey: string | null;
 }
+
+/** Index channels: random plus one popular chart per window. */
+export type CatalogueChannel = "random" | `popular:${PopularWindow}`;
+
+export function catalogueChannel(
+  mode: FeedMode,
+  window: PopularWindow = "week",
+): CatalogueChannel {
+  return mode === "popular" ? `popular:${window}` : "random";
+}
+
 
 export type CatalogueHttp = Pick<
   JsonHttpClient,
@@ -43,6 +61,10 @@ export interface CatalogueIndexOptions {
   popularTarget?: number;
   randomTtlSeconds?: number;
   popularTtlSeconds?: number;
+  /** Per-window overrides; defaults today 125/15m, week =
+   * popularTarget/popularTtlSeconds, month 250/6h, all 250/24h. */
+  popularWindowTargets?: Partial<Record<PopularWindow, number>>;
+  popularWindowTtlSeconds?: Partial<Record<PopularWindow, number>>;
   samplerMaxPerMinute?: number;
   samplerMinBucketLevel?: number;
   minEntries?: number;
@@ -58,22 +80,36 @@ export interface CatalogueIndexOptions {
 }
 
 interface ModeIndex {
+  channel: CatalogueChannel;
+  mode: FeedMode;
+  window: PopularWindow;
   entries: Map<number, IndexEntry>;
   deck: number[];
   cursor: number;
   numPages: number | null;
   nextPopularPage: number;
   sampledPages: Set<number>;
+  /** Last time a draw demanded this channel (sampler priority).
+   * Null = cold: never sampled until first use (week/random are
+   * the legacy always-sampled channels). */
+  lastDemandAt: number | null;
 }
 
-function newModeIndex(): ModeIndex {
+function newModeIndex(channel: CatalogueChannel): ModeIndex {
+  const popular = channel.startsWith("popular:");
   return {
+    channel,
+    mode: popular ? "popular" : "random",
+    window: popular
+      ? (channel.slice("popular:".length) as PopularWindow)
+      : "week",
     entries: new Map(),
     deck: [],
     cursor: 0,
     numPages: null,
     nextPopularPage: 1,
     sampledPages: new Set(),
+    lastDemandAt: null,
   };
 }
 
@@ -82,8 +118,8 @@ const PAGE_SIZE = 25;
 export class CatalogueIndex {
   readonly #http: CatalogueHttp;
   readonly #enabled: boolean;
-  readonly #targets: Record<FeedMode, number>;
-  readonly #ttls: Record<FeedMode, number>;
+  readonly #targets: Record<CatalogueChannel, number>;
+  readonly #ttls: Record<CatalogueChannel, number>;
   readonly #samplerMaxPerMinute: number;
   readonly #samplerMinBucketLevel: number;
   readonly #minEntries: number;
@@ -93,9 +129,12 @@ export class CatalogueIndex {
   readonly #logger: Logger;
   readonly #scheduleDelay: (task: () => void, delayMs: number) => () => void;
   readonly #isReserved: (id: number) => boolean;
-  readonly #indexes: Record<FeedMode, ModeIndex> = {
-    random: newModeIndex(),
-    popular: newModeIndex(),
+  readonly #indexes: Record<CatalogueChannel, ModeIndex> = {
+    random: newModeIndex("random"),
+    "popular:today": newModeIndex("popular:today"),
+    "popular:week": newModeIndex("popular:week"),
+    "popular:month": newModeIndex("popular:month"),
+    "popular:all": newModeIndex("popular:all"),
   };
   #sampleTimestamps: number[] = [];
   #sampling: Promise<boolean> | null = null;
@@ -106,13 +145,33 @@ export class CatalogueIndex {
   constructor(http: CatalogueHttp, options: CatalogueIndexOptions = {}) {
     this.#http = http;
     this.#enabled = options.enabled ?? true;
+    const windowTargets: Record<PopularWindow, number> = {
+      today: 125,
+      week: options.popularTarget ?? 250,
+      month: 250,
+      all: 250,
+      ...options.popularWindowTargets,
+    };
+    const windowTtls: Record<PopularWindow, number> = {
+      today: 900,
+      week: options.popularTtlSeconds ?? 3600,
+      month: 21_600,
+      all: 86_400,
+      ...options.popularWindowTtlSeconds,
+    };
     this.#targets = {
       random: options.randomTarget ?? 2500,
-      popular: options.popularTarget ?? 250,
+      "popular:today": windowTargets.today,
+      "popular:week": windowTargets.week,
+      "popular:month": windowTargets.month,
+      "popular:all": windowTargets.all,
     };
     this.#ttls = {
       random: options.randomTtlSeconds ?? 86_400,
-      popular: options.popularTtlSeconds ?? 3600,
+      "popular:today": windowTtls.today,
+      "popular:week": windowTtls.week,
+      "popular:month": windowTtls.month,
+      "popular:all": windowTtls.all,
     };
     this.#samplerMaxPerMinute = options.samplerMaxPerMinute ?? 2;
     this.#samplerMinBucketLevel = options.samplerMinBucketLevel ?? 3;
@@ -135,16 +194,23 @@ export class CatalogueIndex {
     return this.#enabled;
   }
 
-  size(mode: FeedMode): number {
-    return this.#indexes[mode].entries.size;
+  size(mode: FeedMode, window: PopularWindow = "week"): number {
+    return this.#indexes[catalogueChannel(mode, window)].entries.size;
   }
 
-  numPages(mode: FeedMode): number | null {
-    return this.#indexes[mode].numPages;
+  numPages(mode: FeedMode, window: PopularWindow = "week"): number | null {
+    return this.#indexes[catalogueChannel(mode, window)].numPages;
   }
 
-  has(mode: FeedMode, id: number): boolean {
-    return this.#indexes[mode].entries.has(id);
+  has(mode: FeedMode, id: number, window: PopularWindow = "week"): boolean {
+    return this.#indexes[catalogueChannel(mode, window)].entries.has(id);
+  }
+
+  /** Record demand for a channel so the sampler prioritizes it
+   * (cold popular windows seed on first use, spare budget only). */
+  noteDemand(mode: FeedMode, window: PopularWindow = "week"): void {
+    this.#indexes[catalogueChannel(mode, window)].lastDemandAt = this.#clock();
+    this.scheduleSampler();
   }
 
   /** Boot seed: page 1 per mode only (learn num_pages, seed 25+25)
@@ -155,7 +221,7 @@ export class CatalogueIndex {
     let firstError: unknown = null;
     for (const mode of ["random", "popular"] as const) {
       try {
-        await this.#fetchAndIngest(mode, 1, deadline);
+        await this.#fetchAndIngest(catalogueChannel(mode), 1, deadline);
       } catch (error) {
         if (firstError === null) firstError = error;
       }
@@ -169,15 +235,20 @@ export class CatalogueIndex {
   ingest(
     mode: FeedMode,
     summaries: GallerySummary[],
-    options: { numPages?: number | null; page?: number } = {},
+    options: {
+      numPages?: number | null;
+      page?: number;
+      window?: PopularWindow;
+    } = {},
   ): void {
-    const index = this.#indexes[mode];
+    const channel = catalogueChannel(mode, options.window ?? "week");
+    const index = this.#indexes[channel];
     if (options.numPages != null && options.numPages > 0) {
       index.numPages = options.numPages;
       if (!this.#loggedNumPages) {
         this.#loggedNumPages = true;
         this.#logger.info(
-          `Catalogue index: english num_pages=${options.numPages} (sampled index, targets random=${this.#targets.random} popular=${this.#targets.popular}).`,
+          `Catalogue index: english num_pages=${options.numPages} (sampled index, targets random=${this.#targets.random} popular=${this.#targets["popular:week"]}).`,
         );
       }
     }
@@ -188,40 +259,55 @@ export class CatalogueIndex {
         mode === "popular"
           ? ((options.page ?? 1) - 1) * PAGE_SIZE + position
           : undefined;
-      this.#upsert(mode, summary, now, rank);
+      this.#upsert(channel, summary, now, rank);
       if (mode === "popular") this.#upsert("random", summary, now, undefined);
     });
-    this.#evictAboveTarget(mode);
+    this.#evictAboveTarget(channel);
     if (mode === "popular") this.#evictAboveTarget("random");
-    this.#metrics?.catalogueSize(mode, index.entries.size);
+    this.#metrics?.catalogueSize(this.#label(index), index.entries.size);
     if (mode === "popular") {
       this.#metrics?.catalogueSize("random", this.#indexes.random.entries.size);
     }
   }
 
+  /** Metrics label: legacy channels keep their names, other
+   * windows get catalogue.*.popular.<window>. */
+  #label(index: ModeIndex): string {
+    return index.mode === "popular" && index.window !== "week"
+      ? `popular.${index.window}`
+      : index.mode;
+  }
+
   #upsert(
-    mode: FeedMode,
+    channel: CatalogueChannel,
     summary: GallerySummary,
     now: number,
     rank: number | undefined,
   ): void {
-    const index = this.#indexes[mode];
+    const index = this.#indexes[channel];
     const existing = index.entries.get(summary.id);
+    const englishTitle =
+      summary.englishTitle ?? existing?.englishTitle ?? null;
+    const keys = titleKeys(englishTitle);
     index.entries.set(summary.id, {
       id: summary.id,
-      englishTitle: summary.englishTitle ?? existing?.englishTitle ?? null,
+      englishTitle,
       thumbnailPath: summary.thumbnailPath ?? existing?.thumbnailPath ?? null,
       coverPath: summary.coverPath ?? existing?.coverPath ?? null,
       mediaId: summary.mediaId ?? existing?.mediaId ?? null,
       fetchedAt: now,
-      source: mode,
-      ...(rank !== undefined ? { rank } : existing?.rank !== undefined && mode === "popular" ? { rank: existing.rank } : {}),
+      source: index.mode,
+      ...(index.mode === "popular" ? { window: index.window } : {}),
+      coreKey: keys.coreKey,
+      groupKey: keys.groupKey,
+      dedupeKey: keys.dedupeKey,
+      ...(rank !== undefined ? { rank } : existing?.rank !== undefined && index.mode === "popular" ? { rank: existing.rank } : {}),
     });
   }
 
-  #evictAboveTarget(mode: FeedMode): void {
-    const index = this.#indexes[mode];
-    const target = this.#targets[mode];
+  #evictAboveTarget(channel: CatalogueChannel): void {
+    const index = this.#indexes[channel];
+    const target = this.#targets[channel];
     while (index.entries.size > target) {
       let victim: IndexEntry | null = null;
       for (const entry of index.entries.values()) {
@@ -246,14 +332,14 @@ export class CatalogueIndex {
   /** Drop an entry everywhere (detail 404 / non-English on the
    * lazy detail fetch). */
   evict(id: number): void {
-    for (const mode of ["random", "popular"] as const) {
-      this.#indexes[mode].entries.delete(id);
+    for (const index of Object.values(this.#indexes)) {
+      index.entries.delete(id);
     }
     this.#metrics?.catalogueEvictedNotFound();
   }
 
-  #isFresh(mode: FeedMode, entry: IndexEntry): boolean {
-    return this.#clock() - entry.fetchedAt < this.#ttls[mode];
+  #isFresh(index: ModeIndex, entry: IndexEntry): boolean {
+    return this.#clock() - entry.fetchedAt < this.#ttls[index.channel];
   }
 
   /** Synchronous draw. `accept` is the caller's atomic
@@ -264,10 +350,19 @@ export class CatalogueIndex {
    * back to the legacy SearchPool path. Fresh entries are served
    * first; stale entries only when no fresh candidate is accepted
    * (stale-on-error posture while the sampler refreshes). */
-  draw(mode: FeedMode, accept: (id: number) => boolean): IndexEntry | null {
+  draw(
+    mode: FeedMode,
+    accept: (entry: IndexEntry) => boolean,
+    window: PopularWindow = "week",
+  ): IndexEntry | null {
     if (!this.#enabled) return null;
-    const index = this.#indexes[mode];
-    if (index.entries.size < this.#minEntries) {
+    const index = this.#indexes[catalogueChannel(mode, window)];
+    index.lastDemandAt = this.#clock();
+    const minEntries = Math.min(
+      this.#minEntries,
+      Math.max(1, this.#targets[index.channel]),
+    );
+    if (index.entries.size < minEntries) {
       this.scheduleSampler();
       return null;
     }
@@ -275,14 +370,14 @@ export class CatalogueIndex {
       mode === "popular"
         ? this.#drawPopular(index, accept)
         : this.#drawRandom(index, accept);
-    if (entry !== null) this.#metrics?.catalogueServed(mode);
+    if (entry !== null) this.#metrics?.catalogueServed(this.#label(index));
     this.scheduleSampler();
     return entry;
   }
 
   #drawRandom(
     index: ModeIndex,
-    accept: (id: number) => boolean,
+    accept: (entry: IndexEntry) => boolean,
   ): IndexEntry | null {
     for (const freshOnly of [true, false]) {
       if (index.deck.length === 0) this.#reshuffle(index);
@@ -293,11 +388,11 @@ export class CatalogueIndex {
         const id = index.deck.pop()!;
         const entry = index.entries.get(id);
         if (!entry) continue; // evicted since the deck was built
-        if (freshOnly && !this.#isFresh("random", entry)) {
+        if (freshOnly && !this.#isFresh(index, entry)) {
           skipped.push(id);
           continue;
         }
-        if (!accept(id)) {
+        if (!accept(entry)) {
           skipped.push(id);
           continue;
         }
@@ -314,7 +409,7 @@ export class CatalogueIndex {
 
   #drawPopular(
     index: ModeIndex,
-    accept: (id: number) => boolean,
+    accept: (entry: IndexEntry) => boolean,
   ): IndexEntry | null {
     const ranked = [...index.entries.values()].sort(
       (a, b) =>
@@ -326,8 +421,8 @@ export class CatalogueIndex {
       for (let scanned = 0; scanned < ranked.length; scanned += 1) {
         const entry = ranked[index.cursor % ranked.length];
         index.cursor = (index.cursor + 1) % ranked.length;
-        if (freshOnly && !this.#isFresh("popular", entry)) continue;
-        if (!accept(entry.id)) continue;
+        if (freshOnly && !this.#isFresh(index, entry)) continue;
+        if (!accept(entry)) continue;
         return entry;
       }
     }
@@ -342,15 +437,31 @@ export class CatalogueIndex {
     }
   }
 
-  needsSampling(mode: FeedMode): boolean {
+  needsSampling(mode: FeedMode, window: PopularWindow = "week"): boolean {
     if (!this.#enabled) return false;
-    const index = this.#indexes[mode];
-    if (index.entries.size < this.#targets[mode]) return true;
+    return this.#channelNeedsSampling(
+      this.#indexes[catalogueChannel(mode, window)],
+    );
+  }
+
+  #channelNeedsSampling(index: ModeIndex): boolean {
+    if (index.entries.size < this.#targets[index.channel]) return true;
     let oldest = Infinity;
     for (const entry of index.entries.values()) {
       oldest = Math.min(oldest, entry.fetchedAt);
     }
-    return this.#clock() - oldest >= this.#ttls[mode];
+    return this.#clock() - oldest >= this.#ttls[index.channel];
+  }
+
+  /** Channels the sampler may spend on: legacy random/week always,
+   * other windows only once demanded (seed on first use). */
+  #sampleableChannels(): ModeIndex[] {
+    return Object.values(this.#indexes).filter(
+      (index) =>
+        index.channel === "random" ||
+        index.channel === "popular:week" ||
+        index.lastDemandAt !== null,
+    );
   }
 
   /** Kick the background sampler loop if there is anything to
@@ -358,7 +469,11 @@ export class CatalogueIndex {
    * sampleOnce's spare-budget rules. */
   scheduleSampler(): void {
     if (!this.#enabled || this.#closed || this.#cancelScheduled) return;
-    if (!this.needsSampling("random") && !this.needsSampling("popular")) {
+    if (
+      !this.#sampleableChannels().some((index) =>
+        this.#channelNeedsSampling(index),
+      )
+    ) {
       return;
     }
     const intervalMs =
@@ -387,17 +502,20 @@ export class CatalogueIndex {
 
   async #sampleOnce(): Promise<boolean> {
     if (!this.#enabled || this.#closed) return false;
-    const mode = this.#pickSampleMode();
-    if (mode === null) return false;
+    const index = this.#pickSampleChannel();
+    if (index === null) return false;
+    const mode = index.mode;
     if (this.#http.cooldownRemaining() > 0) return false;
     if (this.#http.budgetLevel() < this.#samplerMinBucketLevel) return false;
     if (this.#clock() - this.#http.lastBudgetWaitAt() < 60) return false;
     if (!this.#rateWindowHasRoom()) return false;
 
-    const index = this.#indexes[mode];
     let page: number;
     if (mode === "popular") {
-      const maxPage = Math.max(1, Math.ceil(this.#targets.popular / PAGE_SIZE));
+      const maxPage = Math.max(
+        1,
+        Math.ceil(this.#targets[index.channel] / PAGE_SIZE),
+      );
       page = index.nextPopularPage;
       index.nextPopularPage = page >= maxPage ? 1 : page + 1;
     } else if (index.numPages === null) {
@@ -407,7 +525,7 @@ export class CatalogueIndex {
     }
 
     try {
-      const count = await this.#fetchAndIngest(mode, page, null, true);
+      const count = await this.#fetchAndIngest(index.channel, page, null, true);
       if (count === 0 && mode === "random" && (index.numPages ?? 1) > 1) {
         // Shrinking catalogue / empty random page: retry once on a
         // different page, still inside the sampler rate cap.
@@ -415,32 +533,42 @@ export class CatalogueIndex {
         if (this.#rateWindowHasRoom()) {
           let retry = this.#randomPage(index);
           if (retry === page) retry = page === 1 ? 2 : page - 1;
-          await this.#fetchAndIngest(mode, retry, null, true);
+          await this.#fetchAndIngest(index.channel, retry, null, true);
         }
       }
       return true;
     } catch (error) {
       this.#logger.warn(
-        `Catalogue sampler (${mode} page ${page}) failed; serving stale index: ${error instanceof Error ? error.message : String(error)}`,
+        `Catalogue sampler (${index.channel} page ${page}) failed; serving stale index: ${error instanceof Error ? error.message : String(error)}`,
       );
       return false;
     }
   }
 
-  #pickSampleMode(): FeedMode | null {
-    const randomNeeds = this.needsSampling("random");
-    const popularNeeds = this.needsSampling("popular");
-    if (!randomNeeds && !popularNeeds) return null;
-    // Popular head first (small target, churns hourly), then the
-    // random sample; once both are at target, refresh whichever
-    // is stale.
-    if (popularNeeds && this.size("popular") < this.#targets.popular) {
-      return "popular";
-    }
-    if (randomNeeds && this.size("random") < this.#targets.random) {
-      return "random";
-    }
-    return popularNeeds ? "popular" : "random";
+  #pickSampleChannel(): ModeIndex | null {
+    const needing = this.#sampleableChannels().filter((index) =>
+      this.#channelNeedsSampling(index),
+    );
+    if (needing.length === 0) return null;
+    // Demand priority (spare budget only — the gates in
+    // #sampleOnce still apply): windows actually being served
+    // first, most recently demanded first; then the legacy order
+    // (popular-week head, then random); below-target before
+    // stale-refresh within each class.
+    const legacyOrder = (index: ModeIndex): number =>
+      index.channel === "popular:week" ? 0 : index.channel === "random" ? 1 : 2;
+    needing.sort((a, b) => {
+      const aDemanded = a.lastDemandAt !== null ? 0 : 1;
+      const bDemanded = b.lastDemandAt !== null ? 0 : 1;
+      if (aDemanded !== bDemanded) return aDemanded - bDemanded;
+      const aBelow = a.entries.size < this.#targets[a.channel] ? 0 : 1;
+      const bBelow = b.entries.size < this.#targets[b.channel] ? 0 : 1;
+      if (aBelow !== bBelow) return aBelow - bBelow;
+      const demandDelta = (b.lastDemandAt ?? 0) - (a.lastDemandAt ?? 0);
+      if (demandDelta !== 0) return demandDelta;
+      return legacyOrder(a) - legacyOrder(b);
+    });
+    return needing[0];
   }
 
   #randomPage(index: ModeIndex): number {
@@ -462,16 +590,20 @@ export class CatalogueIndex {
   }
 
   async #fetchAndIngest(
-    mode: FeedMode,
+    channel: CatalogueChannel,
     page: number,
     deadline: number | null,
     sampled = false,
   ): Promise<number> {
+    const index = this.#indexes[channel];
     if (sampled) {
       this.#sampleTimestamps.push(this.#clock());
-      this.#metrics?.catalogueSamplerCall(mode);
+      this.#metrics?.catalogueSamplerCall(this.#label(index));
     }
-    const data = await this.#http.getJson(buildSearchUrl(page, mode), deadline);
+    const data = await this.#http.getJson(
+      buildSearchUrl(page, index.mode, { window: index.window }),
+      deadline,
+    );
     if (typeof data !== "object" || data === null || Array.isArray(data)) {
       throw new TypeError("Upstream search response was not an object.");
     }
@@ -481,12 +613,13 @@ export class CatalogueIndex {
     const summaries = result
       .map((item) => gallerySummaryFromSearchItem(item))
       .filter((item): item is GallerySummary => item !== null);
-    this.ingest(mode, summaries, {
+    this.ingest(index.mode, summaries, {
       numPages:
         typeof learned === "number" && Number.isInteger(learned) && learned > 0
           ? learned
           : null,
       page,
+      window: index.window,
     });
     return summaries.length;
   }

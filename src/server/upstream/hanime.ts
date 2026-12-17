@@ -9,12 +9,23 @@
  * no-repeat store and cache — hanime failures can never consume
  * nhentai budget, trip its cooldown, or block its feed. */
 
-import type { FeedMode, HanimeItem } from "../../shared/api-types.js";
+import type {
+  FeedFilters,
+  FeedMode,
+  HanimeItem,
+  PopularWindow,
+} from "../../shared/api-types.js";
+import { dedupeKeyForTitle } from "../../shared/title-key.js";
 import { HttpError } from "../http/errors.js";
 import { mintVariantUrls, registerImageHosts } from "../img/index.js";
 import { consoleLogger, type Logger } from "../http/request-context.js";
 import type { Metrics } from "../metrics.js";
-import { monotonicSeconds, RecentServedStore, type Clock } from "../stores.js";
+import {
+  monotonicSeconds,
+  RecentServedStore,
+  type Clock,
+  type SimilarPlan,
+} from "../stores.js";
 import { UpstreamBlocked } from "./errors.js";
 import type { JsonHttpClient } from "./http-client.js";
 
@@ -29,6 +40,14 @@ export interface HanimePickerOptions {
   logger?: Logger;
   clock?: Clock;
   random?: () => number;
+  /** FEED_QUALITY_ENABLED=0: title dedupe off, new params rejected
+   * upstream of here; legacy behaviour restored. */
+  feedQualityEnabled?: boolean;
+}
+
+export interface HanimeBatchOptions {
+  window?: PopularWindow;
+  filters?: FeedFilters;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,6 +129,7 @@ export class HanimePicker {
   readonly #clock: Clock;
   readonly #random: () => number;
   readonly #recent: RecentServedStore;
+  readonly #feedQualityEnabled: boolean;
 
   #catalogue: HanimeItem[] | null = null;
   #catalogueAt = 0;
@@ -132,6 +152,7 @@ export class HanimePicker {
     this.#clock = options.clock ?? monotonicSeconds;
     this.#random = options.random ?? Math.random;
     this.#recent = new RecentServedStore(options.recentMax ?? 1000);
+    this.#feedQualityEnabled = options.feedQualityEnabled ?? true;
   }
 
   async #loadCatalogue(): Promise<HanimeItem[]> {
@@ -194,38 +215,93 @@ export class HanimePicker {
     }
   }
 
-  /** Draw one item honouring the no-repeat window. Synchronous
-   * after catalogue load, so reserve-at-draw is atomic. */
+  #keyFor(item: HanimeItem): string | null {
+    return this.#feedQualityEnabled
+      ? dedupeKeyForTitle(item.title, item.brand)
+      : null;
+  }
+
+  #reserve(item: HanimeItem): boolean {
+    return this.#recent.tryReserveWithKey(item.id, this.#keyFor(item));
+  }
+
+  #forceReserve(item: HanimeItem): void {
+    this.#recent.forgetWithKey(item.id, this.#keyFor(item));
+    this.#reserve(item);
+  }
+
+  /** Draw one item honouring the no-repeat window (+ title key).
+   * Synchronous after catalogue load, so reserve-at-draw is atomic. */
   #draw(catalogue: HanimeItem[], mode: FeedMode): HanimeItem {
     if (mode === "popular") {
       for (let scanned = 0; scanned < this.#popular.length; scanned += 1) {
         const item =
           this.#popular[this.#popularCursor % this.#popular.length];
         this.#popularCursor += 1;
-        if (this.#recent.tryReserve(item.id)) return item;
+        if (this.#reserve(item)) return item;
       }
       // Whole catalogue inside the no-repeat window: serve the
       // most-viewed anyway rather than erroring.
       const top = this.#popular[0];
-      this.#recent.forget(top.id);
-      this.#recent.tryReserve(top.id);
+      this.#forceReserve(top);
       return top;
     }
     for (;;) {
       if (this.#deck.length === 0) this.#reshuffle(catalogue);
       const item = this.#deck.pop()!;
-      if (this.#recent.tryReserve(item.id)) return item;
+      if (this.#reserve(item)) return item;
       // Deck drained into the no-repeat window (small catalogue):
       // if everything left is recent, accept a repeat.
-      if (this.#deck.every((entry) => this.#recent.has(entry.id))) {
-        this.#recent.forget(item.id);
-        this.#recent.tryReserve(item.id);
+      if (
+        this.#deck.every(
+          (entry) =>
+            this.#recent.has(entry.id) ||
+            this.#recent.hasKey(this.#keyFor(entry)),
+        )
+      ) {
+        this.#forceReserve(item);
         return item;
       }
     }
   }
 
-  async nextSingle(mode: FeedMode): Promise<HanimeItem> {
+  /** Local honest filter: tags include/exclude (case-insensitive,
+   * exact tag strings) + brand. Language/pages/artist/etc are
+   * rejected at validation for hanime, never silently ignored. */
+  #matchesFilters(item: HanimeItem, filters: FeedFilters): boolean {
+    const tags = new Set(item.tags.map((tag) => tag.toLowerCase()));
+    for (const tag of filters.includeTags ?? []) {
+      if (!tags.has(tag)) return false;
+    }
+    for (const tag of filters.excludeTags ?? []) {
+      if (tags.has(tag)) return false;
+    }
+    if (filters.brand) {
+      if (!item.brand || item.brand.toLowerCase() !== filters.brand) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  #assertWindow(window: PopularWindow | undefined): void {
+    if (window !== undefined && window !== "all") {
+      throw new HttpError(422, [
+        {
+          type: "value_error",
+          loc: ["body", "popularWindow"],
+          msg: "Hanime only supports the 'all' popular window",
+          input: window,
+        },
+      ]);
+    }
+  }
+
+  async nextSingle(
+    mode: FeedMode,
+    window?: PopularWindow,
+  ): Promise<HanimeItem> {
+    this.#assertWindow(window);
     const catalogue = await this.#loadCatalogue();
     const item = this.#draw(catalogue, mode);
     this.#metrics?.hanimePickServed();
@@ -235,8 +311,44 @@ export class HanimePicker {
   async batch(
     n: number,
     mode: FeedMode,
-  ): Promise<{ items: HanimeItem[]; errors: number }> {
+    options: HanimeBatchOptions = {},
+  ): Promise<{ items: HanimeItem[]; errors: number; exhausted?: boolean }> {
+    this.#assertWindow(options.window);
     const catalogue = await this.#loadCatalogue();
+    const filters = options.filters;
+    const filtering = Boolean(
+      filters &&
+        (filters.includeTags?.length ||
+          filters.excludeTags?.length ||
+          filters.brand),
+    );
+    if (filtering && filters) {
+      // Finite filtered universe: walk candidates in channel order
+      // (views for popular, shuffled for random), reserving as we
+      // go; drained = exhausted, honestly.
+      const candidates = catalogue.filter((item) =>
+        this.#matchesFilters(item, filters),
+      );
+      if (mode === "popular") {
+        candidates.sort((a, b) => (b.views ?? 0) - (a.views ?? 0));
+      } else {
+        for (let i = candidates.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(this.#random() * (i + 1));
+          [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+        }
+      }
+      const items: HanimeItem[] = [];
+      let scannedAll = true;
+      for (const item of candidates) {
+        if (items.length >= n) {
+          scannedAll = false;
+          break;
+        }
+        if (this.#reserve(item)) items.push(withVariants(item));
+      }
+      this.#metrics?.hanimePickServed(items.length);
+      return { items, errors: 0, exhausted: scannedAll };
+    }
     const items: HanimeItem[] = [];
     const seen = new Set<number>();
     // Bounded draws: duplicates only occur when the catalogue is
@@ -249,6 +361,52 @@ export class HanimePicker {
     }
     this.#metrics?.hanimePickServed(items.length);
     return { items, errors: 0 };
+  }
+
+  /** More-like-this, local and free: rank the catalogue by
+   * shared-tag count + same-brand bonus, tie-break views. Seed
+   * 404s honestly; zero-signal items are not "similar". */
+  async createSimilarPlan(
+    seedId: number,
+    filters?: FeedFilters,
+  ): Promise<{ seedKey: string | null; plan: SimilarPlan }> {
+    const catalogue = await this.#loadCatalogue();
+    const seed = catalogue.find((item) => item.id === seedId);
+    if (!seed) throw new HttpError(404, "Seed video not found.");
+    const seedTags = new Set(seed.tags.map((tag) => tag.toLowerCase()));
+    const ranked = catalogue
+      .filter((item) => item.id !== seedId)
+      .filter((item) => !filters || this.#matchesFilters(item, filters))
+      .map((item) => {
+        const shared = item.tags.filter((tag) =>
+          seedTags.has(tag.toLowerCase()),
+        ).length;
+        const sameBrand =
+          seed.brand !== null &&
+          item.brand !== null &&
+          seed.brand.toLowerCase() === item.brand.toLowerCase();
+        return { item, score: shared + (sameBrand ? 2 : 0) };
+      })
+      .filter((entry) => entry.score > 0)
+      .sort(
+        (a, b) =>
+          b.score - a.score || (b.item.views ?? 0) - (a.item.views ?? 0),
+      )
+      .map((entry) => entry.item);
+    let cursor = 0;
+    const plan: SimilarPlan = {
+      nextBatch: async (n: number) => {
+        const items: HanimeItem[] = [];
+        while (cursor < ranked.length && items.length < n) {
+          const item = ranked[cursor];
+          cursor += 1;
+          if (this.#reserve(item)) items.push(withVariants(item));
+        }
+        this.#metrics?.hanimePickServed(items.length);
+        return { items, errors: 0, exhausted: cursor >= ranked.length };
+      },
+    };
+    return { seedKey: this.#keyFor(seed), plan };
   }
 
   /** Drop cached catalogue/deck (stub control + tests). */

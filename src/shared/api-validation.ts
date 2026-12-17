@@ -1,4 +1,6 @@
-import type { BatchOut, FeedItem, FeedMode, FeedSource, HanimeItem, PagesOut, SauceOut } from "./api-types.js";
+import type { BatchOut, FeedCreateRequest, FeedFilters, FeedItem, FeedMode, FeedSource, HanimeItem, PagesOut, PopularWindow, SauceOut } from "./api-types.js";
+
+export type { FeedCreateRequest, FeedFilters, PopularWindow };
 import { MAX_BATCH_SIZE, MAX_GALLERY_ID, MIN_BATCH_SIZE } from "./constants.js";
 
 export interface ValidationIssue {
@@ -50,6 +52,45 @@ export function parseFeedSource(raw: string | null): ParseResult<FeedSource> {
         msg: "Input should be 'nhentai' or 'hanime'",
         input: raw,
         ctx: { expected: "'nhentai' or 'hanime'" },
+      },
+    ],
+  };
+}
+
+export const POPULAR_WINDOWS = ["today", "week", "month", "all"] as const;
+export const FEED_LANGUAGES = [
+  "english",
+  "japanese",
+  "chinese",
+  "korean",
+] as const;
+export const DEFAULT_FEED_LANGUAGE = "english";
+export const DEFAULT_POPULAR_WINDOW: PopularWindow = "week";
+
+export function isPopularWindow(value: unknown): value is PopularWindow {
+  return (
+    value === "today" ||
+    value === "week" ||
+    value === "month" ||
+    value === "all"
+  );
+}
+
+/** Legacy ?window= query param; absent = undefined (legacy). */
+export function parsePopularWindow(
+  raw: string | null,
+): ParseResult<PopularWindow | undefined> {
+  if (raw === null) return { ok: true, value: undefined };
+  if (isPopularWindow(raw)) return { ok: true, value: raw };
+  return {
+    ok: false,
+    issues: [
+      {
+        type: "enum",
+        loc: ["query", "window"],
+        msg: "Input should be 'today', 'week', 'month' or 'all'",
+        input: raw,
+        ctx: { expected: "'today', 'week', 'month' or 'all'" },
       },
     ],
   };
@@ -197,14 +238,13 @@ export function isPagesOut(value: unknown): value is PagesOut {
 /** Feed sessions: create-body, cards-query and token validation.
  * Shapes mirror the existing FastAPI-style 422 issues. */
 
-export interface FeedCreateRequest {
-  source: FeedSource;
-  mode: FeedMode;
-  n: number;
-  excludeIds: number[];
-}
-
 export const MAX_EXCLUDE_IDS = 500;
+export const MAX_FILTER_TAGS = 10;
+export const MAX_FILTER_TEXT_LENGTH = 64;
+/** Scalar name fields (artist/brand/...) allow longer names. */
+export const MAX_FILTER_NAME_LENGTH = 100;
+export const MIN_FILTER_PAGES = 1;
+export const MAX_FILTER_PAGES = 2000;
 /** 32 random bytes, base64url (43 chars, no padding). */
 export const FEED_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
@@ -216,6 +256,234 @@ function issue(
   ctx?: Record<string, unknown>,
 ): ValidationIssue {
   return ctx ? { type, loc, msg, input, ctx } : { type, loc, msg, input };
+}
+
+/** Filter text (tags, artist/group/parody/character, brand) is
+ * compiled into the upstream search query by the server, so the
+ * charset is an allowlist: quotes, colons, brackets, operators and
+ * control characters are rejected outright rather than escaped —
+ * a crafted tag must never smuggle a namespace or pages: term. */
+const FILTER_TEXT_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N} .&'_-]*$/u;
+
+export function canonicalFilterText(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function parseFilterText(
+  value: unknown,
+  loc: Array<string | number>,
+  issues: ValidationIssue[],
+  maxLength: number = MAX_FILTER_TEXT_LENGTH,
+): string | undefined {
+  if (typeof value !== "string") {
+    issues.push(issue("string_type", loc, "Input should be a valid string", value));
+    return undefined;
+  }
+  const canonical = canonicalFilterText(value);
+  if (canonical.length === 0) {
+    issues.push(
+      issue("string_too_short", loc, "String should have at least 1 character", value, { min_length: 1 }),
+    );
+    return undefined;
+  }
+  if (canonical.length > maxLength) {
+    issues.push(
+      issue("string_too_long", loc, `String should have at most ${maxLength} characters`, value, { max_length: maxLength }),
+    );
+    return undefined;
+  }
+  if (!FILTER_TEXT_PATTERN.test(canonical)) {
+    issues.push(
+      issue("string_pattern_mismatch", loc, "Input contains characters that are not allowed in a filter", value),
+    );
+    return undefined;
+  }
+  return canonical;
+}
+
+function parseFilterTags(
+  value: unknown,
+  field: "includeTags" | "excludeTags",
+  issues: ValidationIssue[],
+): string[] | undefined {
+  if (!Array.isArray(value)) {
+    issues.push(
+      issue("list_type", ["body", "filters", field], "Input should be a valid list", value),
+    );
+    return undefined;
+  }
+  if (value.length > MAX_FILTER_TAGS) {
+    issues.push(
+      issue("too_long", ["body", "filters", field], `List should have at most ${MAX_FILTER_TAGS} items`, value.length, { max_length: MAX_FILTER_TAGS }),
+    );
+    return undefined;
+  }
+  const tags = new Set<string>();
+  value.forEach((entry, index) => {
+    const parsed = parseFilterText(entry, ["body", "filters", field, index], issues);
+    if (parsed) tags.add(parsed);
+  });
+  const sorted = [...tags].sort();
+  return sorted.length > 0 ? sorted : undefined;
+}
+
+function parseFilterPages(
+  value: unknown,
+  field: "minPages" | "maxPages",
+  issues: ValidationIssue[],
+): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    issues.push(
+      issue("int_type", ["body", "filters", field], "Input should be a valid integer", value),
+    );
+    return undefined;
+  }
+  if (value < MIN_FILTER_PAGES) {
+    issues.push(
+      issue("greater_than_equal", ["body", "filters", field], `Input should be greater than or equal to ${MIN_FILTER_PAGES}`, value, { ge: MIN_FILTER_PAGES }),
+    );
+    return undefined;
+  }
+  if (value > MAX_FILTER_PAGES) {
+    issues.push(
+      issue("less_than_equal", ["body", "filters", field], `Input should be less than or equal to ${MAX_FILTER_PAGES}`, value, { le: MAX_FILTER_PAGES }),
+    );
+    return undefined;
+  }
+  return value;
+}
+
+const FILTER_FIELDS = new Set([
+  "includeTags",
+  "excludeTags",
+  "language",
+  "minPages",
+  "maxPages",
+  "brand",
+  "artist",
+  "group",
+  "parody",
+  "character",
+]);
+
+/** Parse + canonicalize the filters object. Returns undefined when
+ * absent or when every field canonicalizes away (empty tag lists). */
+function parseFeedFilters(
+  value: unknown,
+  issues: ValidationIssue[],
+): FeedFilters | undefined {
+  if (!isRecord(value)) {
+    issues.push(
+      issue("dict_type", ["body", "filters"], "Input should be a valid dictionary", value),
+    );
+    return undefined;
+  }
+  for (const key of Object.keys(value)) {
+    if (!FILTER_FIELDS.has(key)) {
+      issues.push(
+        issue("extra_forbidden", ["body", "filters", key], "Extra inputs are not permitted", value[key]),
+      );
+    }
+  }
+  const filters: FeedFilters = {};
+  if (value.includeTags !== undefined) {
+    const tags = parseFilterTags(value.includeTags, "includeTags", issues);
+    if (tags) filters.includeTags = tags;
+  }
+  if (value.excludeTags !== undefined) {
+    const tags = parseFilterTags(value.excludeTags, "excludeTags", issues);
+    if (tags) filters.excludeTags = tags;
+  }
+  if (filters.includeTags && filters.excludeTags) {
+    const excluded = new Set(filters.excludeTags);
+    const overlap = filters.includeTags.filter((tag) => excluded.has(tag));
+    if (overlap.length > 0) {
+      issues.push(
+        issue("value_error", ["body", "filters", "excludeTags"], "A tag cannot be both included and excluded", overlap),
+      );
+    }
+  }
+  if (value.language !== undefined) {
+    const language =
+      typeof value.language === "string"
+        ? value.language.trim().toLowerCase()
+        : null;
+    if (language && (FEED_LANGUAGES as readonly string[]).includes(language)) {
+      filters.language = language;
+    } else {
+      issues.push(
+        issue("enum", ["body", "filters", "language"], "Input should be 'english', 'japanese', 'chinese' or 'korean'", value.language, {
+          expected: "'english', 'japanese', 'chinese' or 'korean'",
+        }),
+      );
+    }
+  }
+  if (value.minPages !== undefined) {
+    const pages = parseFilterPages(value.minPages, "minPages", issues);
+    if (pages !== undefined) filters.minPages = pages;
+  }
+  if (value.maxPages !== undefined) {
+    const pages = parseFilterPages(value.maxPages, "maxPages", issues);
+    if (pages !== undefined) filters.maxPages = pages;
+  }
+  if (
+    filters.minPages !== undefined &&
+    filters.maxPages !== undefined &&
+    filters.minPages > filters.maxPages
+  ) {
+    issues.push(
+      issue("value_error", ["body", "filters", "maxPages"], "maxPages should be greater than or equal to minPages", filters.maxPages),
+    );
+  }
+  for (const field of ["brand", "artist", "group", "parody", "character"] as const) {
+    if (value[field] !== undefined) {
+      const text = parseFilterText(
+        value[field],
+        ["body", "filters", field],
+        issues,
+        MAX_FILTER_NAME_LENGTH,
+      );
+      if (text) filters[field] = text;
+    }
+  }
+  return Object.keys(filters).length > 0 ? filters : undefined;
+}
+
+/** Cross-field rules shared by the body parser and the session
+ * manager (direct callers): window only with popular, hanime only
+ * window "all", per-source filter applicability. */
+export function validateFeedCreateSemantics(
+  request: Pick<FeedCreateRequest, "source" | "mode" | "popularWindow" | "filters" | "similarTo">,
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  if (request.popularWindow !== undefined && request.similarTo === undefined) {
+    if (request.mode !== "popular") {
+      issues.push(
+        issue("value_error", ["body", "popularWindow"], "popularWindow is only valid with mode 'popular'", request.popularWindow),
+      );
+    } else if (request.source === "hanime" && request.popularWindow !== "all") {
+      issues.push(
+        issue("value_error", ["body", "popularWindow"], "Hanime only supports the 'all' popular window", request.popularWindow),
+      );
+    }
+  }
+  const filters = request.filters;
+  if (filters) {
+    if (request.source === "hanime") {
+      for (const field of ["language", "minPages", "maxPages", "artist", "group", "parody", "character"] as const) {
+        if (filters[field] !== undefined) {
+          issues.push(
+            issue("value_error", ["body", "filters", field], `${field} is not supported for the hanime source`, filters[field]),
+          );
+        }
+      }
+    } else if (filters.brand !== undefined) {
+      issues.push(
+        issue("value_error", ["body", "filters", "brand"], "brand is only supported for the hanime source", filters.brand),
+      );
+    }
+  }
+  return issues;
 }
 
 export function parseFeedCreateBody(
@@ -230,7 +498,15 @@ export function parseFeedCreateBody(
     };
   }
   const issues: ValidationIssue[] = [];
-  const allowed = new Set(["source", "mode", "n", "excludeIds"]);
+  const allowed = new Set([
+    "source",
+    "mode",
+    "n",
+    "excludeIds",
+    "popularWindow",
+    "filters",
+    "similarTo",
+  ]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       issues.push(
@@ -307,8 +583,60 @@ export function parseFeedCreateBody(
       });
     }
   }
+  let popularWindow: PopularWindow | undefined;
+  if (value.popularWindow !== undefined) {
+    if (isPopularWindow(value.popularWindow)) {
+      popularWindow = value.popularWindow;
+    } else {
+      issues.push(
+        issue("enum", ["body", "popularWindow"], "Input should be 'today', 'week', 'month' or 'all'", value.popularWindow, {
+          expected: "'today', 'week', 'month' or 'all'",
+        }),
+      );
+    }
+  }
+  let filters: FeedFilters | undefined;
+  if (value.filters !== undefined) {
+    filters = parseFeedFilters(value.filters, issues);
+  }
+  let similarTo: { id: number } | undefined;
+  if (value.similarTo !== undefined) {
+    if (!isRecord(value.similarTo)) {
+      issues.push(
+        issue("dict_type", ["body", "similarTo"], "Input should be a valid dictionary", value.similarTo),
+      );
+    } else {
+      for (const key of Object.keys(value.similarTo)) {
+        if (key !== "id") {
+          issues.push(
+            issue("extra_forbidden", ["body", "similarTo", key], "Extra inputs are not permitted", value.similarTo[key]),
+          );
+        }
+      }
+      const id = value.similarTo.id;
+      if (
+        typeof id !== "number" ||
+        !Number.isInteger(id) ||
+        id < 1 ||
+        id > MAX_GALLERY_ID
+      ) {
+        issues.push(
+          issue("int_parsing", ["body", "similarTo", "id"], "Input should be a positive integer id", id ?? null),
+        );
+      } else {
+        similarTo = { id };
+      }
+    }
+  }
+  issues.push(
+    ...validateFeedCreateSemantics({ source, mode, popularWindow, filters, similarTo }),
+  );
   if (issues.length > 0) return { ok: false, issues };
-  return { ok: true, value: { source, mode, n, excludeIds } };
+  const request: FeedCreateRequest = { source, mode, n, excludeIds };
+  if (popularWindow !== undefined) request.popularWindow = popularWindow;
+  if (filters !== undefined) request.filters = filters;
+  if (similarTo !== undefined) request.similarTo = similarTo;
+  return { ok: true, value: request };
 }
 
 export function parseFeedCardsQuery(

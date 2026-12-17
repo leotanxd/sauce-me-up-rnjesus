@@ -55,6 +55,10 @@ export interface Settings {
   feedMaxSessions: number;
   feedMaxConcurrentCreates: number;
   feedBodyMaxBytes: number;
+  /** Feed quality (filters / popular windows / more-like-this /
+   * title dedupe): kill switch FEED_QUALITY_ENABLED=0 rejects the
+   * new params (503) and restores pure legacy behaviour. */
+  feedQualityEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
@@ -101,6 +105,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   feedMaxSessions: 256,
   feedMaxConcurrentCreates: 4,
   feedBodyMaxBytes: 16_384,
+  feedQualityEnabled: true,
 });
 
 export function createSettings(overrides: Partial<Settings> = {}): Settings {
@@ -112,6 +117,9 @@ export function createSettings(overrides: Partial<Settings> = {}): Settings {
   }
   if (process.env.FEED_SESSIONS_ENABLED !== undefined) {
     env.feedSessionsEnabled = process.env.FEED_SESSIONS_ENABLED !== "0";
+  }
+  if (process.env.FEED_QUALITY_ENABLED !== undefined) {
+    env.feedQualityEnabled = process.env.FEED_QUALITY_ENABLED !== "0";
   }
   return { ...DEFAULT_SETTINGS, ...env, ...overrides };
 }

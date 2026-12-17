@@ -32,7 +32,52 @@ function mediaDir(galleryId: number): number {
   return 9000 + galleryId;
 }
 
+// Deterministic feed-quality metadata (tags/pages/language) so
+// e2e can prove filtering, popular windows and more-like-this.
+// Detail page count stays 6 (existing e2e asserts "Page N of 6");
+// `pages` here is search metadata the pages: filter honours.
+const TAG_POOL = [
+  "full color",
+  "sole female",
+  "schoolgirl uniform",
+  "glasses",
+  "maid",
+  "sister",
+  "teacher",
+  "office lady",
+];
+
+interface StubMeta {
+  language: string;
+  pages: number;
+  tags: string[];
+  artist: string;
+  group: string;
+  parody: string;
+  character: string;
+  category: string;
+}
+
+function stubMeta(galleryId: number): StubMeta {
+  const tags = [
+    TAG_POOL[galleryId % TAG_POOL.length],
+    TAG_POOL[(galleryId * 3 + 1) % TAG_POOL.length],
+    TAG_POOL[(galleryId * 7 + 2) % TAG_POOL.length],
+  ];
+  return {
+    language: galleryId % 10 === 0 ? "japanese" : "english",
+    pages: 6 + ((galleryId * 7) % 35),
+    tags: [...new Set(tags)],
+    artist: `artist ${galleryId % 20}`,
+    group: `group ${galleryId % 10}`,
+    parody: `parody ${galleryId % 15}`,
+    character: `character ${galleryId % 25}`,
+    category: "doujinshi",
+  };
+}
+
 function searchItem(galleryId: number): Record<string, unknown> {
+  const meta = stubMeta(galleryId);
   return {
     id: galleryId,
     media_id: String(mediaDir(galleryId)),
@@ -41,7 +86,84 @@ function searchItem(galleryId: number): Record<string, unknown> {
     // Cover in the search payload: the catalogue index serves
     // revealed cards from it before lazy detail loads.
     cover: `galleries/${mediaDir(galleryId)}/cover.jpg`,
+    // Feed-quality catalogue metadata (stub-only extras; the real
+    // search payload is thin, the server must not rely on these).
+    tags: meta.tags,
+    pages: meta.pages,
+    language: meta.language,
   };
+}
+
+/** Parse an upstream search query into matchable terms:
+ * namespace:"quoted value", namespace:value, -namespace:"x",
+ * pages:>=N / pages:<=N / pages:>N / pages:<N / pages:N. */
+function matchesQuery(galleryId: number, query: string): boolean {
+  const meta = stubMeta(galleryId);
+  const termPattern = /(-)?(\w+):(?:"([^"]*)"|(\S+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = termPattern.exec(query)) !== null) {
+    const negated = match[1] === "-";
+    const namespace = match[2].toLowerCase();
+    const value = (match[3] ?? match[4] ?? "").toLowerCase();
+    let hit: boolean;
+    switch (namespace) {
+      case "language":
+        hit = meta.language === value;
+        break;
+      case "tag":
+        hit = meta.tags.includes(value);
+        break;
+      case "artist":
+        hit = meta.artist === value;
+        break;
+      case "group":
+        hit = meta.group === value;
+        break;
+      case "parody":
+        hit = meta.parody === value;
+        break;
+      case "character":
+        hit = meta.character === value;
+        break;
+      case "category":
+        hit = meta.category === value;
+        break;
+      case "pages": {
+        const pagesMatch = /^(>=|<=|>|<)?(\d+)$/.exec(value);
+        if (!pagesMatch) return false;
+        const bound = Number(pagesMatch[2]);
+        hit =
+          pagesMatch[1] === ">="
+            ? meta.pages >= bound
+            : pagesMatch[1] === "<="
+              ? meta.pages <= bound
+              : pagesMatch[1] === ">"
+                ? meta.pages > bound
+                : pagesMatch[1] === "<"
+                  ? meta.pages < bound
+                  : meta.pages === bound;
+        break;
+      }
+      default:
+        return false;
+    }
+    if (negated ? hit : !hit) return false;
+  }
+  return true;
+}
+
+/** Deterministic per-window popularity ordering: each sort gets a
+ * different pseudo-score so window charts visibly differ. */
+function sortScore(galleryId: number, sort: string): number {
+  const prime =
+    sort === "popular-today"
+      ? 2654435761
+      : sort === "popular-month"
+        ? 2246822519
+        : sort === "popular"
+          ? 3266489917
+          : 668265263; // popular-week
+  return (galleryId * prime) % 4294967296;
 }
 
 function detail(galleryId: number): Record<string, unknown> {
@@ -64,8 +186,16 @@ function detail(galleryId: number): Record<string, unknown> {
     cover: { path: `galleries/${mediaDir(galleryId)}/cover.jpg` },
     thumbnail: { path: `galleries/${mediaDir(galleryId)}/thumb.jpg` },
     tags: [
-      { type: "language", name: "english" },
-      { type: "language", name: "translated" },
+      { type: "language", name: stubMeta(galleryId).language },
+      ...(stubMeta(galleryId).language === "english"
+        ? [{ type: "language", name: "translated" }]
+        : []),
+      ...stubMeta(galleryId).tags.map((name) => ({ type: "tag", name })),
+      { type: "artist", name: stubMeta(galleryId).artist },
+      { type: "group", name: stubMeta(galleryId).group },
+      { type: "parody", name: stubMeta(galleryId).parody },
+      { type: "character", name: stubMeta(galleryId).character },
+      { type: "category", name: stubMeta(galleryId).category },
     ],
   };
 }
@@ -89,18 +219,40 @@ class StubTransport implements UpstreamTransport {
     }
     if (parsed.pathname === "/api/v2/search") {
       if (failSearch) throw new Error("stub: search endpoint down");
-      const page = Math.min(
-        NUM_PAGES,
-        Math.max(1, Number(parsed.searchParams.get("page") ?? "1") || 1),
+      const query = parsed.searchParams.get("query") ?? "language:english";
+      const sort = parsed.searchParams.get("sort");
+      const total = NUM_PAGES * PAGE_SIZE;
+      const matching: number[] = [];
+      for (let index = 0; index < total; index += 1) {
+        const id = galleryIdForIndex(index);
+        if (matchesQuery(id, query)) matching.push(id);
+      }
+      if (sort) {
+        matching.sort((a, b) => sortScore(b, sort) - sortScore(a, sort));
+      }
+      const numPages = Math.ceil(matching.length / PAGE_SIZE);
+      const page = Math.max(
+        1,
+        Number(parsed.searchParams.get("page") ?? "1") || 1,
       );
       const start = (page - 1) * PAGE_SIZE;
-      const result = Array.from({ length: PAGE_SIZE }, (_unused, index) =>
-        searchItem(galleryIdForIndex(start + index)),
-      );
-      return jsonResponse({ result, num_pages: NUM_PAGES });
+      const result = matching
+        .slice(start, start + PAGE_SIZE)
+        .map((id) => searchItem(id));
+      return jsonResponse({ result, num_pages: numPages });
     }
     const match = /^\/api\/v2\/galleries\/(\d+)$/.exec(parsed.pathname);
-    if (match) return jsonResponse(detail(Number(match[1])));
+    if (match) {
+      const id = Number(match[1]);
+      if (id < FIRST_ID || id >= FIRST_ID + NUM_PAGES * PAGE_SIZE) {
+        return {
+          statusCode: 404,
+          headers: {},
+          content: new TextEncoder().encode("not found"),
+        };
+      }
+      return jsonResponse(detail(id));
+    }
     return {
       statusCode: 404,
       headers: {},
@@ -260,8 +412,12 @@ class HanimeStubTransport implements UpstreamTransport {
           likes: 500 - index,
           poster_url: `http://127.0.0.1:${IMG_PORT}/hanime/${id}-poster.jpg`,
           cover_url: `http://127.0.0.1:${IMG_PORT}/hanime/${id}-cover.jpg`,
-          brand: "Stub Studio",
-          tags: ["stub", "test"],
+          brand: ["Stub Studio", "Other Studio", "Third Studio"][index % 3],
+          tags: [
+            "stub",
+            ["test", "maid", "glasses", "sister"][index % 4],
+            ["full color", "schoolgirl uniform", "teacher"][index % 3],
+          ],
         };
       });
       return jsonResponse({ data });

@@ -110,21 +110,21 @@ describe("CatalogueIndex ingest/draw", () => {
     expect(index.draw("random", () => true)).toBeNull();
     index.ingest("random", [summary(3)]);
     const reserved = new Set<number>();
-    const first = index.draw("random", (id) => {
-      if (reserved.has(id)) return false;
-      reserved.add(id);
+    const first = index.draw("random", (entry) => {
+      if (reserved.has(entry.id)) return false;
+      reserved.add(entry.id);
       return true;
     });
     expect(first).not.toBeNull();
-    const second = index.draw("random", (id) => {
-      if (reserved.has(id)) return false;
-      reserved.add(id);
+    const second = index.draw("random", (entry) => {
+      if (reserved.has(entry.id)) return false;
+      reserved.add(entry.id);
       return true;
     });
     expect(second?.id).not.toBe(first?.id);
     // Everything reserved -> null (caller falls back to SearchPool).
     reserved.add(1).add(2).add(3);
-    expect(index.draw("random", (id) => !reserved.has(id))).toBeNull();
+    expect(index.draw("random", (entry) => !reserved.has(entry.id))).toBeNull();
 
     const { index: disabled } = makeIndex(
       new FakeCatalogueHttp(),
@@ -144,9 +144,9 @@ describe("CatalogueIndex ingest/draw", () => {
       page: 1,
     });
     const reserved = new Set([10]);
-    const accept = (id: number) => {
-      if (reserved.has(id)) return false;
-      reserved.add(id);
+    const accept = (entry: { id: number }) => {
+      if (reserved.has(entry.id)) return false;
+      reserved.add(entry.id);
       return true;
     };
     expect(index.draw("popular", accept)?.id).toBe(11);
@@ -168,7 +168,7 @@ describe("CatalogueIndex ingest/draw", () => {
     // With #2 reserved, stale #1 still serves (stale-on-error).
     const reserved = new Set([2]);
     expect(
-      index.draw("popular", (id) => !reserved.has(id))?.id,
+      index.draw("popular", (entry) => !reserved.has(entry.id))?.id,
     ).toBe(1);
   });
 });

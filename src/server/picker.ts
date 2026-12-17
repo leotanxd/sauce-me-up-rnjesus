@@ -5,15 +5,21 @@ import type {
   BatchOut,
   FeedCard,
   FeedCreateOut,
+  FeedFilters,
   FeedItem,
   FeedMode,
   FeedPageOut,
   FeedSource,
   FeedState,
   PagesOut,
+  PopularWindow,
   SauceOut,
 } from "../shared/api-types.js";
-import type { FeedCreateRequest } from "../shared/api-validation.js";
+import {
+  validateFeedCreateSemantics,
+  type FeedCreateRequest,
+} from "../shared/api-validation.js";
+import { dedupeKeyForTitle, titleKeys } from "../shared/title-key.js";
 import type { Settings } from "./config.js";
 import { HttpError } from "./http/errors.js";
 import { consoleLogger, type Logger } from "./http/request-context.js";
@@ -25,8 +31,15 @@ import {
   type DetailCache,
   type FeedSession,
   type RecentServedStore,
+  type SimilarPlan,
 } from "./stores.js";
-import type { CatalogueIndex, IndexEntry } from "./upstream/catalogue-index.js";
+import type { CatalogueIndex } from "./upstream/catalogue-index.js";
+import {
+  buildSimilarTierQueries,
+  compileFeedQuery,
+  isFiltering,
+} from "./upstream/feed-query.js";
+import { SearchPoolExhaustedError } from "./upstream/pools.js";
 import { mintVariantUrls } from "./img/index.js";
 import type { UpstreamClient } from "./upstream/client.js";
 import {
@@ -54,6 +67,24 @@ function createDetailFlight(): DetailFlight {
   });
   promise.catch(() => {});
   return { promise, resolve, reject };
+}
+
+/** A finite candidate universe (filtered pool / similarity tiers /
+ * hanime filtered list) is drained. Sessions mark themselves
+ * exhausted; a create with zero cards fails honestly. */
+export class FeedExhaustedError extends Error {
+  constructor(message = "No galleries matched the feed.") {
+    super(message);
+    this.name = "FeedExhaustedError";
+  }
+}
+
+export interface PickOptions {
+  window?: PopularWindow;
+  filters?: FeedFilters;
+  /** Precompiled custom query (similarity tier). Bypasses the
+   * catalogue index exactly like a filtering filter set. */
+  query?: string;
 }
 
 export interface SaucePickerOptions {
@@ -200,7 +231,7 @@ export class SaucePicker {
    * availability fallback; detail, when fetched, still verifies
    * and evicts on 404/non-English (see pages()). */
   async #serveFromIndex(
-    entry: IndexEntry,
+    entry: GallerySummary,
     deadline: number | null,
   ): Promise<SauceOut> {
     const buildUrl = async (
@@ -233,36 +264,136 @@ export class SaucePicker {
     };
   }
 
+  #keyForTitle(title: string | null | undefined): string | null {
+    return this.#settings.feedQualityEnabled
+      ? dedupeKeyForTitle(title)
+      : null;
+  }
+
   async next(
     mode: FeedMode = "random",
     deadline: number | null = null,
+    options: PickOptions = {},
   ): Promise<SauceOut> {
     const effectiveDeadline =
       deadline ?? this.#clock() + this.#settings.pickBudgetSeconds;
-    const reserved: number[] = [];
+    const window: PopularWindow =
+      mode === "popular" ? (options.window ?? "week") : "week";
+    const filtering =
+      options.query !== undefined || isFiltering(options.filters);
+    const language = options.filters?.language ?? "english";
+    const reserved: Array<{ id: number; key: string | null }> = [];
+    const forgetReserved = () => {
+      for (const entry of reserved) {
+        this.#recent.forgetWithKey(entry.id, entry.key);
+      }
+    };
     let drawFailures = 0;
+
+    // Filtered / similarity channels bypass the catalogue index:
+    // index entries cannot prove tag/language/pages compliance, so
+    // candidates come from the per-filter search pool whose query
+    // already enforced them upstream. Serve from the summary with
+    // lazy detail (pageCount null), same trust level as index
+    // serving. NOTE: exclude-tags are enforced by the upstream
+    // query; any future hard blocklist must still run pre-serve.
+    if (filtering) {
+      const query = options.query ?? compileFeedQuery(options.filters);
+      if (!this.#client.getGalleryForQuery) {
+        throw new HttpError(503, "Filtered feeds are unavailable.", {
+          "Retry-After": "3600",
+        });
+      }
+      try {
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          if (this.#clock() > effectiveDeadline) break;
+          let gallery: GallerySummary;
+          try {
+            gallery = await this.#client.getGalleryForQuery(
+              query,
+              effectiveDeadline,
+              mode,
+              window,
+            );
+          } catch (error) {
+            if (error instanceof SearchPoolExhaustedError) {
+              throw new FeedExhaustedError(
+                "No galleries matched the feed filters.",
+              );
+            }
+            if (error instanceof UpstreamBlocked) {
+              throw new HttpError(
+                503,
+                "The upstream source is busy. Please retry shortly.",
+                {
+                  "Retry-After": String(
+                    Math.max(1, Math.trunc(error.retryAfter)),
+                  ),
+                },
+              );
+            }
+            drawFailures += 1;
+            if (drawFailures >= 2) {
+              throw new HttpError(502, this.#settings.upstream502Text);
+            }
+            continue;
+          }
+          const key = this.#keyForTitle(gallery.englishTitle);
+          if (!this.#recent.tryReserveWithKey(gallery.id, key)) continue;
+          reserved.push({ id: gallery.id, key });
+          const served = await this.#serveFromIndex(
+            gallery,
+            effectiveDeadline,
+          );
+          this.#metrics?.pickServed();
+          return served;
+        }
+        throw new FeedExhaustedError(
+          "No new galleries matched the feed filters.",
+        );
+      } catch (error) {
+        if (error instanceof HttpError) this.#metrics?.pickError();
+        forgetReserved();
+        throw error;
+      }
+    }
 
     // Serve-from-index first (zero upstream when warm). The draw
     // is synchronous and reserve-at-draw against the same
-    // no-repeat window, so it is atomic. Any miss (cold/small
-    // index, deck exhausted into the window) falls through to the
-    // legacy SearchPool + detail-verify path below, unchanged.
+    // no-repeat window (+ title key), so it is atomic. Any miss
+    // (cold/small index, deck exhausted into the window) falls
+    // through to the legacy SearchPool + detail-verify path below.
     if (this.#catalogue?.enabled) {
-      const entry = this.#catalogue.draw(mode, (id) =>
-        this.#recent.tryReserve(id),
+      const entry = this.#catalogue.draw(
+        mode,
+        (candidate) =>
+          this.#recent.tryReserveWithKey(
+            candidate.id,
+            this.#settings.feedQualityEnabled ? candidate.dedupeKey : null,
+          ),
+        window,
       );
       if (entry !== null) {
-        reserved.push(entry.id);
+        reserved.push({
+          id: entry.id,
+          key: this.#settings.feedQualityEnabled ? entry.dedupeKey : null,
+        });
         try {
           const served = await this.#serveFromIndex(entry, effectiveDeadline);
           this.#metrics?.pickServed();
           return served;
         } catch (error) {
-          for (const galleryId of reserved) this.#recent.forget(galleryId);
+          forgetReserved();
           throw error;
         }
       }
-      this.#metrics?.catalogueFallback(mode);
+      this.#metrics?.catalogueFallback(
+        mode === "popular" && window !== "week"
+          ? `popular.${window}`
+          : mode,
+      );
+    } else {
+      this.#catalogue?.noteDemand(mode, window);
     }
 
     try {
@@ -273,6 +404,7 @@ export class SaucePicker {
           gallery = await this.#client.getRandomEnglishGallery(
             effectiveDeadline,
             mode,
+            window,
           );
         } catch (error) {
           if (error instanceof UpstreamBlocked) {
@@ -293,8 +425,9 @@ export class SaucePicker {
         }
 
         // Atomic check-and-reserve: no await between check and set.
-        if (!this.#recent.tryReserve(gallery.id)) continue;
-        reserved.push(gallery.id);
+        const key = this.#keyForTitle(gallery.englishTitle);
+        if (!this.#recent.tryReserveWithKey(gallery.id, key)) continue;
+        reserved.push({ id: gallery.id, key });
 
         let detail: GalleryDetail;
         try {
@@ -334,9 +467,26 @@ export class SaucePicker {
           throw error;
         }
 
-        if (detail.isEnglish === false) {
+        if (detail.hasLanguage(language) === false) {
           this.#metrics?.pickRerolled();
           continue;
+        }
+        // Detail may refine the title key (pretty title): if that
+        // key is already reserved by another card, re-roll; never
+        // unreserve the draw-time key. Otherwise reserve the
+        // refined key too so re-uploads under either title dedupe.
+        if (this.#settings.feedQualityEnabled) {
+          const detailKey = dedupeKeyForTitle(
+            detail.englishTitle ?? detail.prettyTitle,
+          );
+          if (detailKey !== null && detailKey !== key) {
+            if (this.#recent.hasKey(detailKey)) {
+              this.#metrics?.pickRerolled();
+              continue;
+            }
+            this.#recent.rememberKey(detailKey);
+            reserved.push({ id: gallery.id, key: detailKey });
+          }
         }
         this.#metrics?.pickServed();
         return await this.#serve(gallery, detail, effectiveDeadline);
@@ -347,12 +497,81 @@ export class SaucePicker {
       );
     } catch (error) {
       if (error instanceof HttpError) this.#metrics?.pickError();
-      for (const galleryId of reserved) this.#recent.forget(galleryId);
+      forgetReserved();
       throw error;
     }
   }
 
-  async nextSingle(mode: FeedMode = "random"): Promise<SauceOut> {
+  /** More-like-this plan: seed detail (cached, ~1 token) -> typed
+   * tags -> tiered queries drained in order through the filtered
+   * pools. Seed 404 fails the create honestly; all tiers empty
+   * surfaces as exhausted. */
+  async createSimilarPlan(
+    seedId: number,
+    filters?: FeedFilters,
+  ): Promise<{ seedKey: string | null; plan: SimilarPlan }> {
+    const deadline = this.#clock() + this.#settings.pickBudgetSeconds;
+    let detail: GalleryDetail;
+    try {
+      detail = await this.#getDetail(seedId, deadline);
+    } catch (error) {
+      if (error instanceof ResourceNotFoundError) {
+        throw new HttpError(404, "Seed gallery not found.");
+      }
+      if (error instanceof UpstreamBlocked) {
+        throw new HttpError(
+          503,
+          "The upstream source is busy. Please retry shortly.",
+          {
+            "Retry-After": String(Math.max(1, Math.trunc(error.retryAfter))),
+          },
+        );
+      }
+      throw new HttpError(502, this.#settings.upstream502Text);
+    }
+    const tiers = buildSimilarTierQueries(detail, filters);
+    if (tiers.length === 0) {
+      throw new HttpError(
+        422,
+        "Seed gallery has no tags to find similar galleries from.",
+      );
+    }
+    const seedKey = this.#settings.feedQualityEnabled
+      ? titleKeys(detail.englishTitle ?? detail.prettyTitle).dedupeKey
+      : null;
+    let tierIndex = 0;
+    const plan: SimilarPlan = {
+      nextBatch: async (n: number) => {
+        while (tierIndex < tiers.length) {
+          try {
+            const batch = await this.batch(n, "random", {
+              query: tiers[tierIndex],
+              filters,
+            });
+            return {
+              items: batch.items,
+              errors: batch.errors,
+              exhausted:
+                batch.exhausted === true && tierIndex >= tiers.length - 1,
+            };
+          } catch (error) {
+            if (error instanceof FeedExhaustedError) {
+              tierIndex += 1;
+              continue;
+            }
+            throw error;
+          }
+        }
+        return { items: [], errors: 0, exhausted: true };
+      },
+    };
+    return { seedKey, plan };
+  }
+
+  async nextSingle(
+    mode: FeedMode = "random",
+    window?: PopularWindow,
+  ): Promise<SauceOut> {
     if (this.#pickSlots <= 0) {
       this.#metrics?.pickAdmissionRejected();
       throw new HttpError(503, "The service is busy. Please retry shortly.", {
@@ -363,14 +582,18 @@ export class SaucePicker {
     this.#metrics?.pickAdmissionAccepted();
     const started = this.#clock();
     try {
-      return await this.next(mode);
+      return await this.next(mode, null, { window });
     } finally {
       this.#pickSlots += 1;
       this.#metrics?.observePickDuration(this.#clock() - started);
     }
   }
 
-  async batch(n: number, mode: FeedMode = "random"): Promise<BatchOut> {
+  async batch(
+    n: number,
+    mode: FeedMode = "random",
+    options: PickOptions = {},
+  ): Promise<BatchOut & { exhausted?: boolean }> {
     if (this.#batchSlots <= 0) {
       throw new HttpError(503, "The service is busy. Please retry shortly.", {
         "Retry-After": "3",
@@ -379,18 +602,23 @@ export class SaucePicker {
     this.#batchSlots -= 1;
     const started = this.#clock();
     try {
-      return await this.#batch(n, mode);
+      return await this.#batch(n, mode, options);
     } finally {
       this.#batchSlots += 1;
       this.#metrics?.observeBatchDuration(this.#clock() - started);
     }
   }
 
-  async #batch(n: number, mode: FeedMode): Promise<BatchOut> {
+  async #batch(
+    n: number,
+    mode: FeedMode,
+    options: PickOptions,
+  ): Promise<BatchOut & { exhausted?: boolean }> {
     const deadline = this.#clock() + this.#settings.batchBudgetSeconds;
     const cap = Math.max(1, this.#settings.batchConcurrency);
     const items: SauceOut[] = [];
     let errors = 0;
+    let exhausted = false;
     let lastHttpError: HttpError | null = null;
 
     interface Outcome {
@@ -417,7 +645,7 @@ export class SaucePicker {
           settled: false,
           promise: Promise.resolve(null as unknown as Outcome),
         };
-        outcome.promise = this.next(mode, pickDeadline).then(
+        outcome.promise = this.next(mode, pickDeadline, options).then(
           (item) => {
             outcome.settled = true;
             outcome.item = item;
@@ -457,7 +685,9 @@ export class SaucePicker {
         items.push(outcome.item);
       } else {
         errors += 1;
-        if (outcome.error instanceof HttpError) {
+        if (outcome.error instanceof FeedExhaustedError) {
+          exhausted = true;
+        } else if (outcome.error instanceof HttpError) {
           lastHttpError = outcome.error;
         } else {
           this.#logger.warn(
@@ -468,10 +698,13 @@ export class SaucePicker {
     }
 
     if (items.length === 0) {
+      if (exhausted) {
+        throw new FeedExhaustedError("No galleries matched the feed.");
+      }
       if (lastHttpError?.statusCode === 503) throw lastHttpError;
       throw new HttpError(502, "Upstream returned no galleries.");
     }
-    return { items, errors };
+    return exhausted ? { items, errors, exhausted } : { items, errors };
   }
 
   async pages(galleryId: number): Promise<PagesOut> {
@@ -558,7 +791,12 @@ export interface FeedCandidateSource {
   batch(
     n: number,
     mode: FeedMode,
-  ): Promise<{ items: FeedItem[]; errors: number }>;
+    options?: PickOptions,
+  ): Promise<{ items: FeedItem[]; errors: number; exhausted?: boolean }>;
+  createSimilarPlan?(
+    seedId: number,
+    filters?: FeedFilters,
+  ): Promise<{ seedKey: string | null; plan: SimilarPlan }>;
 }
 
 export interface FeedSessionManagerOptions {
@@ -627,6 +865,19 @@ export class FeedSessionManager {
         "Retry-After": "3600",
       });
     }
+    const hasQualityParams =
+      request.popularWindow !== undefined ||
+      request.filters !== undefined ||
+      request.similarTo !== undefined;
+    if (hasQualityParams && !this.#settings.feedQualityEnabled) {
+      throw new HttpError(503, "Feed quality features are disabled.", {
+        "Retry-After": "3600",
+      });
+    }
+    const semanticIssues = validateFeedCreateSemantics(request);
+    if (semanticIssues.length > 0) {
+      throw new HttpError(422, semanticIssues);
+    }
     if (request.source === "hanime" && !this.#settings.hanimeEnabled) {
       throw new HttpError(503, "Hanime source is disabled.", {
         "Retry-After": "3600",
@@ -639,12 +890,46 @@ export class FeedSessionManager {
     }
     this.#createSlots -= 1;
     try {
+      // More-like-this is its own channel: mode forced to random.
+      const mode: FeedMode = request.similarTo ? "random" : request.mode;
+      let similarPlan: SimilarPlan | null = null;
+      let seedKey: string | null = null;
+      if (request.similarTo) {
+        const source = this.#sources[request.source];
+        if (!source.createSimilarPlan) {
+          throw new HttpError(503, "More-like-this is unavailable.", {
+            "Retry-After": "3600",
+          });
+        }
+        const prepared = await source.createSimilarPlan(
+          request.similarTo.id,
+          request.filters,
+        );
+        similarPlan = prepared.plan;
+        seedKey = prepared.seedKey;
+      }
       const now = this.#clock();
       const token = this.#newToken();
+      const seen = new Set(request.excludeIds);
+      if (request.similarTo) seen.add(request.similarTo.id);
       const session: FeedSession = {
         idHash: hashToken(token),
         source: request.source,
-        mode: request.mode,
+        mode,
+        // Similar channel forces random; any window is ignored.
+        popularWindow: request.similarTo ? undefined : request.popularWindow,
+        filters: request.filters,
+        similarTo: request.similarTo,
+        similarPlan,
+        finiteSource:
+          request.similarTo !== undefined ||
+          (request.source === "nhentai" && isFiltering(request.filters)) ||
+          (request.source === "hanime" &&
+            Boolean(
+              request.filters?.includeTags?.length ||
+                request.filters?.excludeTags?.length ||
+                request.filters?.brand,
+            )),
         createdAt: now,
         lastAccessAt: now,
         expiresAt: now + this.#settings.feedIdleTtlSeconds,
@@ -652,7 +937,8 @@ export class FeedSessionManager {
         nextSeq: 0,
         queue: [],
         delivered: [],
-        seen: new Set(request.excludeIds),
+        seen,
+        seenKeys: new Set(seedKey ? [seedKey] : []),
         refill: null,
         refillError: null,
         exhausted: false,
@@ -669,7 +955,14 @@ export class FeedSessionManager {
         // No half-born sessions: surface the picker failure.
         if (fillError instanceof HttpError) throw fillError;
         if (session.exhausted) {
-          throw new HttpError(502, "Upstream returned no galleries.");
+          throw new HttpError(
+            502,
+            request.similarTo
+              ? "No similar galleries were found."
+              : request.filters
+                ? "No galleries matched the feed filters."
+                : "Upstream returned no galleries.",
+          );
         }
         throw new HttpError(502, this.#settings.upstream502Text);
       }
@@ -677,7 +970,7 @@ export class FeedSessionManager {
       this.#metrics?.feedSessionCreated();
       const cards = this.#deliver(session, -1, request.n);
       this.#maybeRefill(session);
-      return {
+      const out: FeedCreateOut = {
         feedId: token,
         source: session.source,
         mode: session.mode,
@@ -686,6 +979,17 @@ export class FeedSessionManager {
         state: this.#state(session),
         expiresInSeconds: this.#expiresIn(session),
       };
+      // Echoes only when requested: legacy creates byte-identical.
+      if (request.popularWindow !== undefined && !request.similarTo) {
+        out.popularWindow = request.popularWindow;
+      }
+      if (request.filters !== undefined) {
+        out.appliedFilters = request.filters;
+      }
+      if (request.similarTo !== undefined) {
+        out.similarTo = request.similarTo;
+      }
+      return out;
     } finally {
       this.#createSlots += 1;
     }
@@ -820,13 +1124,24 @@ export class FeedSessionManager {
         target - session.queue.length,
       );
       let items: FeedItem[];
+      let batchExhausted: boolean;
       try {
-        const batch = await this.#sources[session.source].batch(
-          want,
-          session.mode,
-        );
+        const batch = session.similarPlan
+          ? await session.similarPlan.nextBatch(want)
+          : await this.#sources[session.source].batch(want, session.mode, {
+              window: session.popularWindow,
+              filters: session.filters,
+            });
         items = batch.items;
+        batchExhausted = batch.exhausted === true;
       } catch (error) {
+        if (error instanceof FeedExhaustedError) {
+          // Finite universe drained: honest exhaustion, not an
+          // error/backoff state.
+          session.exhausted = true;
+          session.refillError = null;
+          return;
+        }
         session.refillError = {
           status: error instanceof HttpError ? error.statusCode : 502,
           retryAfterSeconds:
@@ -842,18 +1157,35 @@ export class FeedSessionManager {
       let added = 0;
       for (const item of items) {
         if (session.seen.has(item.id)) continue;
+        // Title/group dedupe, recomputed from the card title
+        // (hanime brand is the group analogue).
+        const key = this.#settings.feedQualityEnabled
+          ? dedupeKeyForTitle(
+              item.title,
+              "brand" in item ? item.brand : null,
+            )
+          : null;
+        if (key !== null && session.seenKeys.has(key)) continue;
         if (session.seen.size >= this.#settings.feedSeenCap) {
           session.exhausted = true;
           break;
         }
         session.seen.add(item.id);
+        if (key !== null) session.seenKeys.add(key);
         session.queue.push({ seq: session.nextSeq, item });
         session.nextSeq += 1;
         added += 1;
       }
+      if (batchExhausted) session.exhausted = true;
       if (added === 0) {
         session.zeroNewChunks += 1;
-        if (session.zeroNewChunks >= ZERO_NEW_CHUNKS_TO_EXHAUST) {
+        // Finite sources report their own exhaustion; zero-new
+        // chunks there just mean session-level dedupe is eating
+        // candidates, so keep draining instead of giving up.
+        if (
+          !session.finiteSource &&
+          session.zeroNewChunks >= ZERO_NEW_CHUNKS_TO_EXHAUST
+        ) {
           session.exhausted = true;
         }
       } else {

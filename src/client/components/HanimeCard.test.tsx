@@ -87,3 +87,43 @@ describe("HanimeCard image variants", () => {
     expect(img(container).className).not.toContain("is-blurred-pre")
   })
 })
+
+describe("HanimeCard action buttons (thumb-zone rail)", () => {
+  it("Watch is the 64px primary word pill; Source/Dim clear 48px; all press-feedback", () => {
+    renderCard(true)
+    const watch = screen.getByRole("link", { name: /Watch on hanime\.tv/ })
+    expect(watch.className).toContain("min-h-16")
+    expect(watch.className).toContain("min-w-16")
+    expect(watch.className).toContain("btn-press")
+    expect(watch.className).toContain("flex-col")
+    expect(watch.textContent).toContain("Watch")
+    const source = screen.getByRole("link", { name: /Source/ })
+    expect(source.className).toContain("min-h-12")
+    expect(source.className).toContain("btn-press")
+    expect(source.textContent).toContain("Source")
+    const dim = screen.getByRole("button", { name: "Dim: OFF" })
+    expect(dim.getAttribute("aria-pressed")).toBe("false")
+    expect(dim.className).toContain("min-h-12")
+    expect(dim.textContent).toContain("Dim")
+  })
+
+  it("dimmed exit is discoverable: Show UI label at near-full opacity", () => {
+    const onToggleDim = vi.fn()
+    render(
+      <HanimeCard
+        item={item}
+        blurred={true}
+        onToggleBlur={() => {}}
+        dimmed={true}
+        onToggleDim={onToggleDim}
+      />,
+    )
+    const dim = screen.getByRole("button", { name: "Dim: ON — show UI" })
+    expect(dim.getAttribute("aria-pressed")).toBe("true")
+    expect(dim.textContent).toContain("Show UI")
+    expect(dim.className).toContain("opacity-90")
+    expect(dim.className).not.toMatch(/(^|\s)opacity-40(\s|$)/)
+    fireEvent.click(dim)
+    expect(onToggleDim).toHaveBeenCalledTimes(1)
+  })
+})

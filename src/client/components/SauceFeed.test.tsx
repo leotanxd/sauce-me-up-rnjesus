@@ -17,8 +17,17 @@ vi.mock("../lib/api", () => {
       this.retryAfterSeconds = retryAfterSeconds
     }
   }
+  class FeedFiltersUnavailable extends Error {
+    constructor() {
+      super(
+        "Filtered feed is unavailable right now. Clear filters or try again.",
+      )
+      this.name = "FeedFiltersUnavailable"
+    }
+  }
   return {
     ApiError,
+    FeedFiltersUnavailable,
     fetchFeedFirst: vi.fn(),
     fetchFeedBatch: vi.fn(),
     fetchSaucePages: vi.fn(),
@@ -377,9 +386,9 @@ describe("SauceFeed UI zoom inventory", () => {
     const { container } = render(<SauceFeed />)
     await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
 
-    // Source switcher + mode toggle + one column group per
-    // mounted card; the settled feed mounts three cards.
-    expect(container.querySelectorAll(".ui-zoom")).toHaveLength(5)
+    // Source switcher + mode toggle + filters pill + one column
+    // group per mounted card; the settled feed mounts three cards.
+    expect(container.querySelectorAll(".ui-zoom")).toHaveLength(6)
 
     // The toggle group carries both mode buttons.
     const toggle = screen.getByRole("group", { name: "Feed mode" })

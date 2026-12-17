@@ -78,6 +78,6 @@ describe("HanimeCard", () => {
     )
     expect(open).toHaveBeenCalledWith(item.url, "_blank", "noreferrer")
     expect(screen.getByText(/1\.2M views/)).toBeTruthy()
-    expect(screen.getByRole("link", { name: "▶ Watch" })).toBeTruthy()
+    expect(screen.getByRole("link", { name: /Watch on hanime\.tv/ })).toBeTruthy()
   })
 })

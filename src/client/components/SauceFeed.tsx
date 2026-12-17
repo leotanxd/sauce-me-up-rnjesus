@@ -1,10 +1,26 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react"
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react"
 import SauceCard from "./SauceCard"
 import HanimeCard from "./HanimeCard"
 import SourceSwitcher from "./SourceSwitcher"
 import { isHanimeItem, type FeedSource } from "../../shared/api-types"
 import LoadingGirl from "./LoadingGirl"
 import ModeToggle from "./ModeToggle"
+import FilterPanel, { FiltersPill } from "./FilterPanel"
+import PopularWindow from "./PopularWindow"
+import {
+  POPULAR_WINDOWS,
+  activeFilterCount,
+  filterSummaryChips,
+  type FeedFilters,
+  type PopularWindow as PopularWindowValue,
+} from "../lib/filters"
+import { shouldIgnoreFeedShortcuts } from "../lib/keyboard"
 import PillButton from "./ui/PillButton"
 import { useSauceFeed } from "../hooks/useSauceFeed"
 import { useUiZoom } from "../hooks/useUiZoom"
@@ -34,6 +50,15 @@ export default function SauceFeed() {
     prefetchSource,
     switchMode,
     prefetchMode,
+    filters,
+    popularWindow,
+    similarTo,
+    applyFilters,
+    clearFilters,
+    setPopularWindow,
+    moreLikeThis,
+    clearSimilar,
+    exhaustedWithFilters,
     error,
     loadingMore,
     waitSeconds,
@@ -67,6 +92,13 @@ export default function SauceFeed() {
   useEffect(() => {
     if (error) setAnnouncement(error)
   }, [error])
+  // Declared after the error announcement so the specific
+  // no-matches message wins over the generic exhausted text.
+  useEffect(() => {
+    if (exhaustedWithFilters) {
+      setAnnouncement("No matches for those filters")
+    }
+  }, [exhaustedWithFilters])
   const firstSourceRef = useRef(true)
   useEffect(() => {
     if (firstSourceRef.current) {
@@ -124,6 +156,9 @@ export default function SauceFeed() {
   useEffect(() => () => window.clearTimeout(leaveTimerRef.current), [])
 
   const handleSwitch = (next: boolean) => {
+    if (similarTo) {
+      setAnnouncement(next ? "Popular feed" : "Random feed")
+    }
     // Mid-fade, ANY second click is the latest choice: cancel the
     // pending switch and act now. (This check must come first —
     // a click back to the current mode has next === popular, and
@@ -137,7 +172,7 @@ export default function SauceFeed() {
       switchMode(next)
       return
     }
-    if (!items.length || next === popular) {
+    if (!items.length || (next === popular && !similarTo)) {
       switchMode(next)
       return
     }
@@ -178,17 +213,174 @@ export default function SauceFeed() {
     }, 170)
   }
 
+  // ---- Feed quality: filters panel, popular window, similar ----
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const filterCount = activeFilterCount(filters, source)
+
+  const handleApplyFilters = useCallback(
+    (next: FeedFilters) => {
+      setFiltersOpen(false)
+      applyFilters(next)
+      setAnnouncement(
+        activeFilterCount(next, source) > 0
+          ? "Filters applied"
+          : "Filters cleared",
+      )
+    },
+    [applyFilters, source],
+  )
+  const handleClearFilters = useCallback(() => {
+    clearFilters()
+    setAnnouncement("Filters cleared")
+  }, [clearFilters])
+  const handleWindowChange = useCallback(
+    (next: PopularWindowValue) => {
+      setPopularWindow(next)
+      setAnnouncement(
+        POPULAR_WINDOWS.find((entry) => entry.id === next)?.announcement ??
+          "Popular feed",
+      )
+    },
+    [setPopularWindow],
+  )
+  const handleMoreLikeThis = useCallback(
+    (id: number) => {
+      moreLikeThis(id)
+      setAnnouncement(`More like #${id}`)
+    },
+    [moreLikeThis],
+  )
+  const handleClearSimilar = useCallback(() => {
+    clearSimilar()
+    setAnnouncement(popular ? "Popular feed" : "Random feed")
+  }, [clearSimilar, popular])
+
+  // F opens filters, M is more-like-this on the current card.
+  // Guarded like the arrow keys (never while typing or on a
+  // control), and inert while dimmed or the panel is open — dim
+  // hides the chrome these shortcuts belong to.
+  const currentItemId = items[activeIndex]?.id
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || filtersOpen || dimmed) return
+      if (shouldIgnoreFeedShortcuts(e)) return
+      const key = e.key.toLowerCase()
+      if (key === "f") {
+        e.preventDefault()
+        setFiltersOpen(true)
+      } else if (key === "m" && currentItemId !== undefined) {
+        e.preventDefault()
+        handleMoreLikeThis(currentItemId)
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [filtersOpen, dimmed, currentItemId, handleMoreLikeThis])
+
+  const filterPanel = filtersOpen ? (
+    <FilterPanel
+      source={source}
+      filters={filters}
+      onApply={handleApplyFilters}
+      onClose={() => setFiltersOpen(false)}
+    />
+  ) : null
+
+  // Top chrome shared by the empty and feed views: source |
+  // mode | filters, with the popular-window sub-pill or the
+  // more-like-this context chip under the toggle.
+  const topChrome = (onModeSwitch: (next: boolean) => void) => (
+    <>
+      <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
+      <ModeToggle
+        popular={popular}
+        similarActive={similarTo !== null}
+        onSwitch={onModeSwitch}
+      />
+      <FiltersPill
+        count={filterCount}
+        expanded={filtersOpen}
+        onClick={() => setFiltersOpen(true)}
+      />
+      {similarTo ? (
+        <div
+          className="ui-zoom fixed left-1/2 top-[calc(max(0.75rem,env(safe-area-inset-top))+4.25rem)] z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/20 bg-white/10 py-1 pl-4 pr-1 text-sm font-medium text-white backdrop-blur"
+          title="Filters still apply"
+        >
+          <span>Like #{similarTo.id}</span>
+          <button
+            type="button"
+            aria-label="Exit more like this"
+            onClick={handleClearSimilar}
+            className="grid h-12 w-12 min-h-12 min-w-12 place-items-center rounded-full text-base leading-none transition-colors duration-150 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+          >
+            ×
+          </button>
+        </div>
+      ) : popular && source === "nhentai" ? (
+        <PopularWindow value={popularWindow} onChange={handleWindowChange} />
+      ) : null}
+    </>
+  )
+
+  const exhaustedActions = (
+    <>
+      <p className="px-6 text-center text-base font-medium text-white">
+        Nothing matches those filters.
+      </p>
+      <ul
+        aria-label="Active filters"
+        className="flex max-w-md flex-wrap justify-center gap-2 px-6"
+      >
+        {filterSummaryChips(filters, source, similarTo).map((chip) => (
+          <li
+            key={chip}
+            className="rounded-full border border-white/20 bg-white/10 px-3 py-1 text-sm text-neutral-200"
+          >
+            {chip}
+          </li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap justify-center gap-3">
+        <PillButton
+          accent
+          onClick={() => setFiltersOpen(true)}
+          className="px-8 py-4 text-base font-medium transition-colors duration-150"
+        >
+          Edit filters
+        </PillButton>
+        <PillButton
+          onClick={handleClearFilters}
+          className="px-8 py-4 text-base font-medium backdrop-blur transition-colors duration-150"
+        >
+          Clear filters
+        </PillButton>
+      </div>
+    </>
+  )
+
+  const mainLabel = similarTo
+    ? `More like #${similarTo.id} ${source === "hanime" ? "hanime video" : "sauce"} feed`
+    : `${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`
+
   if (!items.length) {
     return (
+      <>
       <main
-        key={`${source}:${popular ? "popular" : "random"}`}
-        aria-label={`${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`}
+        key={`${source}:${popular ? "popular" : "random"}:${feedGen}`}
+        aria-label={mainLabel}
         className="feed-swap-in h-[100dvh] bg-black text-white flex flex-col items-center justify-center gap-3"
       >
         {liveRegion}
-        <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
-        <ModeToggle popular={popular} onSwitch={switchMode} />
-        {error ? (
+        {topChrome((next) => {
+          if (similarTo) {
+            setAnnouncement(next ? "Popular feed" : "Random feed")
+          }
+          switchMode(next)
+        })}
+        {exhaustedWithFilters ? (
+          exhaustedActions
+        ) : error ? (
           <>
             <p className="text-sm text-neutral-400">{error}</p>
             <PillButton accent onClick={retry} className="px-8 py-4 text-base font-medium transition-colors duration-150">
@@ -214,6 +406,8 @@ export default function SauceFeed() {
           Blur media
         </label>
       </main>
+      {filterPanel}
+      </>
     )
   }
 
@@ -232,16 +426,15 @@ export default function SauceFeed() {
       style={{ "--ui-zoom": uiScale } as CSSProperties}
     >
       {liveRegion}
-      <div className={chromeClass}>
-        <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
-        <ModeToggle popular={popular} onSwitch={handleSwitch} />
+      <div className={chromeClass} data-feed-chrome>
+        {topChrome(handleSwitch)}
       </div>
 
       {/* prefetch failure notice — without this, a failed load mid-feed
           was invisible (the error only rendered on the empty screen).
           Deliberately NOT dimmed away: it is a transient, actionable
           alert, not viewing chrome. */}
-      {error && !loadingMore && (
+      {error && !loadingMore && !exhaustedWithFilters && (
         <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] inset-x-0 z-20 flex justify-center">
           <div className="ui-zoom flex items-center gap-3 rounded-full bg-white/10 backdrop-blur px-2 py-1 border border-white/20">
             <p className="text-xs text-white">{error}</p>
@@ -257,13 +450,13 @@ export default function SauceFeed() {
       )}
 
       <main
-        key={`${source}:${popular ? "popular" : "random"}`}
+        key={`${source}:${popular ? "popular" : "random"}:${feedGen}`}
         ref={feedRef}
         onScroll={onFeedScroll}
         className={`sauce-feed feed-swap-in transition-[opacity,transform] duration-[160ms] ease-in ${
           leaving ? "opacity-0 translate-y-1 pointer-events-none" : ""
         }`}
-        aria-label={`${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`}
+        aria-label={mainLabel}
       >
         {items.map((sauce, i) =>
           // Windowing: only the active card ±2 is mounted. Far cards
@@ -284,6 +477,7 @@ export default function SauceFeed() {
               onToggleBlur={toggleBlur}
               dimmed={dimmed}
               onToggleDim={toggleDim}
+              onMoreLikeThis={handleMoreLikeThis}
               current={i === activeIndex}
               priority={i - activeIndex <= 1 ? "high" : "low"}
               nearActive={Math.abs(i - activeIndex) <= 1}
@@ -296,6 +490,7 @@ export default function SauceFeed() {
               onToggleBlur={toggleBlur}
               dimmed={dimmed}
               onToggleDim={toggleDim}
+              onMoreLikeThis={handleMoreLikeThis}
               current={i === activeIndex}
               priority={i - activeIndex <= 1 ? "high" : "low"}
               nearActive={Math.abs(i - activeIndex) <= 1}
@@ -327,7 +522,16 @@ export default function SauceFeed() {
             />
           </div>
         )}
+        {/* Mid-feed exhaustion on a narrowed channel: an end
+            placeholder with the same snap geometry and the same
+            Edit/Clear actions as the empty state. */}
+        {exhaustedWithFilters && (
+          <div className="sauce-card flex flex-col items-center justify-center gap-3 bg-black text-white">
+            {exhaustedActions}
+          </div>
+        )}
       </main>
+      {filterPanel}
     </div>
   )
 }

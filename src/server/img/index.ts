@@ -23,6 +23,7 @@
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { recordCdnSample } from "../upstream/cdn.js";
 import { ImageVariantCache } from "./cache.js";
 
 export { ImageVariantCache } from "./cache.js";
@@ -75,6 +76,11 @@ export interface ImageHandlerDeps {
   transform?: (source: Buffer, variant: ImageVariant) => Promise<Buffer>;
   /** Test seam: pre-built cache (inspectable). */
   cache?: ImageVariantCache;
+  /** Latency-recording hook for measured CDN host selection:
+   * called once per upstream fetch hop with the hop URL, elapsed
+   * ms to response headers, and whether the hop succeeded (200 or
+   * redirect). Defaults to the CDN registry in upstream/cdn.ts. */
+  onCdnSample?: (url: string, latencyMs: number, ok: boolean) => void;
 }
 
 const DEV_SECRET = "sauce-me-up-dev-img-secret";
@@ -400,11 +406,13 @@ async function readBodyCapped(
 async function fetchSource(
   initial: URL,
   deps: Required<Pick<ImageHandlerDeps, "fetchImpl" | "maxSourceBytes" | "upstreamTimeoutMs">> &
-    Pick<ImageHandlerDeps, "allowHosts">,
+    Pick<ImageHandlerDeps, "allowHosts" | "onCdnSample">,
 ): Promise<Buffer> {
+  const recordSample = deps.onCdnSample ?? recordCdnSample;
   let url = initial;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     let response: Response;
+    const fetchStarted = performance.now();
     try {
       response = await deps.fetchImpl(url.toString(), {
         redirect: "manual",
@@ -415,8 +423,15 @@ async function fetchSource(
         signal: AbortSignal.timeout(deps.upstreamTimeoutMs),
       });
     } catch {
+      recordSample(url.toString(), performance.now() - fetchStarted, false);
       throw new UpstreamError("upstream fetch failed");
     }
+    recordSample(
+      url.toString(),
+      performance.now() - fetchStarted,
+      response.status === 200 ||
+        [301, 302, 303, 307, 308].includes(response.status),
+    );
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => undefined);
@@ -510,6 +525,7 @@ export function createImageHandler(deps: ImageHandlerDeps = {}): ImageHandler {
           maxSourceBytes,
           upstreamTimeoutMs,
           allowHosts: deps.allowHosts,
+          onCdnSample: deps.onCdnSample,
         });
         try {
           return await transform(sourceBytes, variant);

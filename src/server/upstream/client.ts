@@ -1,6 +1,6 @@
 /** Upstream API facade over transport, CDN, and search pools. */
 
-import type { FeedMode } from "../../shared/api-types.js";
+import type { FeedMode, PopularWindow } from "../../shared/api-types.js";
 import { MediaUrlBuilder } from "./cdn.js";
 import { JsonHttpClient } from "./http-client.js";
 import { GalleryDetail, type GallerySummary } from "./models.js";
@@ -15,6 +15,17 @@ export interface UpstreamClient {
   getRandomEnglishGallery(
     deadline?: number | null,
     mode?: FeedMode,
+    window?: PopularWindow,
+  ): Promise<GallerySummary>;
+  /** Draw from a custom search query (filtered / similarity pool).
+   * Optional so test fakes predating feed quality still satisfy
+   * the interface; the real client always implements it. Throws
+   * SearchPoolExhaustedError when the query universe is drained. */
+  getGalleryForQuery?(
+    query: string,
+    deadline?: number | null,
+    mode?: FeedMode,
+    window?: PopularWindow,
   ): Promise<GallerySummary>;
   getGalleryDetails(
     galleryId: number,
@@ -58,8 +69,22 @@ export class NhentaiClient implements UpstreamClient {
   getRandomEnglishGallery(
     deadline: number | null = null,
     mode: FeedMode = "random",
+    window: PopularWindow = "week",
   ): Promise<GallerySummary> {
-    return this.#pool.next(mode, deadline);
+    return this.#pool.next(mode, deadline, { window });
+  }
+
+  getGalleryForQuery(
+    query: string,
+    deadline: number | null = null,
+    mode: FeedMode = "random",
+    window: PopularWindow = "week",
+  ): Promise<GallerySummary> {
+    return this.#pool.next(mode, deadline, { window, query });
+  }
+
+  get searchPool(): SearchPool {
+    return this.#pool;
   }
 
   upstreamLastSuccessAt(): number | null {

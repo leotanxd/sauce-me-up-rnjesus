@@ -7,21 +7,71 @@ import {
   parseFeedCreateBody,
   parseFeedMode,
   parseFeedSource,
+  parsePopularWindow,
   parseFeedToken,
   parseGalleryId,
   type FeedCreateRequest,
   type ValidationIssue,
 } from "../../shared/api-validation.js";
-import type { FeedMode, FeedSource } from "../../shared/api-types.js";
+import type {
+  FeedMode,
+  FeedSource,
+  PopularWindow,
+} from "../../shared/api-types.js";
 import { HttpError } from "../http/errors.js";
 
 function validationError(issues: ValidationIssue[]): HttpError {
   return new HttpError(422, issues);
 }
 
-export function parseNextQuery(searchParams: URLSearchParams): {
+export interface LegacyQueryOptions {
+  feedQualityEnabled?: boolean;
+}
+
+/** Legacy ?window= semantics: only with mode=popular, hanime only
+ * "all", and rejected while the feed-quality kill switch is off.
+ * Absent window = legacy behaviour, byte-identical. */
+function resolveWindow(
+  searchParams: URLSearchParams,
+  mode: FeedMode,
+  source: FeedSource,
+  options: LegacyQueryOptions,
+): { window: PopularWindow | undefined; issues: ValidationIssue[] } {
+  const parsed = parsePopularWindow(searchParams.get("window"));
+  if (!parsed.ok) return { window: undefined, issues: parsed.issues };
+  const window = parsed.value;
+  if (window === undefined) return { window, issues: [] };
+  if (options.feedQualityEnabled === false) {
+    throw new HttpError(503, "Feed quality features are disabled.", {
+      "Retry-After": "3600",
+    });
+  }
+  const issues: ValidationIssue[] = [];
+  if (mode !== "popular") {
+    issues.push({
+      type: "value_error",
+      loc: ["query", "window"],
+      msg: "window is only valid with mode 'popular'",
+      input: window,
+    });
+  } else if (source === "hanime" && window !== "all") {
+    issues.push({
+      type: "value_error",
+      loc: ["query", "window"],
+      msg: "Hanime only supports the 'all' popular window",
+      input: window,
+    });
+  }
+  return { window, issues };
+}
+
+export function parseNextQuery(
+  searchParams: URLSearchParams,
+  options: LegacyQueryOptions = {},
+): {
   mode: FeedMode;
   source: FeedSource;
+  window: PopularWindow | undefined;
 } {
   const mode = parseFeedMode(searchParams.get("mode"));
   const source = parseFeedSource(searchParams.get("source"));
@@ -30,13 +80,19 @@ export function parseNextQuery(searchParams: URLSearchParams): {
     ...(source.ok ? [] : source.issues),
   ];
   if (!mode.ok || !source.ok) throw validationError(issues);
-  return { mode: mode.value, source: source.value };
+  const resolved = resolveWindow(searchParams, mode.value, source.value, options);
+  if (resolved.issues.length > 0) throw validationError(resolved.issues);
+  return { mode: mode.value, source: source.value, window: resolved.window };
 }
 
-export function parseBatchQuery(searchParams: URLSearchParams): {
+export function parseBatchQuery(
+  searchParams: URLSearchParams,
+  options: LegacyQueryOptions = {},
+): {
   n: number;
   mode: FeedMode;
   source: FeedSource;
+  window: PopularWindow | undefined;
 } {
   const n = parseBatchSize(searchParams.get("n"));
   const mode = parseFeedMode(searchParams.get("mode"));
@@ -47,7 +103,14 @@ export function parseBatchQuery(searchParams: URLSearchParams): {
     ...(source.ok ? [] : source.issues),
   ];
   if (!n.ok || !mode.ok || !source.ok) throw validationError(issues);
-  return { n: n.value, mode: mode.value, source: source.value };
+  const resolved = resolveWindow(searchParams, mode.value, source.value, options);
+  if (resolved.issues.length > 0) throw validationError(resolved.issues);
+  return {
+    n: n.value,
+    mode: mode.value,
+    source: source.value,
+    window: resolved.window,
+  };
 }
 
 export function parsePagesPath(rawGalleryId: string): number {

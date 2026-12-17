@@ -77,6 +77,11 @@ export function gallerySummaryFromSearchItem(raw: unknown): GallerySummary | nul
   };
 }
 
+export interface TypedTag {
+  type: string; // tag | artist | group | parody | character | category | language | ...
+  name: string; // canonical: trimmed, lowercased
+}
+
 export class GalleryDetail {
   readonly id: number;
   readonly englishTitle: string | null;
@@ -86,6 +91,9 @@ export class GalleryDetail {
   readonly coverPath: string | null;
   readonly thumbnailPath: string | null;
   readonly languages: ReadonlySet<string>;
+  /** All typed tags from the detail payload (feed quality:
+   * more-like-this tiers are built from these). */
+  readonly tags: readonly TypedTag[];
 
   constructor(init: {
     id: number;
@@ -96,6 +104,7 @@ export class GalleryDetail {
     coverPath: string | null;
     thumbnailPath: string | null;
     languages: ReadonlySet<string>;
+    tags?: readonly TypedTag[];
   }) {
     this.id = init.id;
     this.englishTitle = init.englishTitle;
@@ -105,6 +114,7 @@ export class GalleryDetail {
     this.coverPath = init.coverPath;
     this.thumbnailPath = init.thumbnailPath;
     this.languages = init.languages;
+    this.tags = init.tags ?? [];
   }
 
   static empty(galleryId: number): GalleryDetail {
@@ -128,14 +138,21 @@ export class GalleryDetail {
     const pretty = title.pretty;
     const pages = data.pages;
     const languages = new Set<string>();
+    const tags: TypedTag[] = [];
     if (Array.isArray(data.tags)) {
       for (const tag of data.tags) {
         if (
           isRecord(tag) &&
-          tag.type === "language" &&
-          typeof tag.name === "string"
+          typeof tag.type === "string" &&
+          typeof tag.name === "string" &&
+          tag.name.trim()
         ) {
-          languages.add(tag.name);
+          const parsed = {
+            type: tag.type.trim().toLowerCase(),
+            name: tag.name.trim().replace(/\s+/g, " ").toLowerCase(),
+          };
+          tags.push(parsed);
+          if (parsed.type === "language") languages.add(parsed.name);
         }
       }
     }
@@ -148,12 +165,28 @@ export class GalleryDetail {
       coverPath: mediaPath(data.cover),
       thumbnailPath: mediaPath(data.thumbnail),
       languages,
+      tags,
     });
   }
 
-  get isEnglish(): boolean | null {
+  /** Names of one tag type, in payload order, deduped. */
+  tagsOfType(type: string): string[] {
+    const seen = new Set<string>();
+    for (const tag of this.tags) {
+      if (tag.type === type) seen.add(tag.name);
+    }
+    return [...seen];
+  }
+
+  /** Language-aware check: null = detail carried no language
+   * tags (unknown, do not re-roll on unknowns). */
+  hasLanguage(language: string): boolean | null {
     if (this.languages.size === 0) return null;
-    return this.languages.has("english");
+    return this.languages.has(language.trim().toLowerCase());
+  }
+
+  get isEnglish(): boolean | null {
+    return this.hasLanguage("english");
   }
 
   displayTitle(summary?: GallerySummary | null): string {

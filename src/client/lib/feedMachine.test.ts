@@ -622,3 +622,124 @@ describe("feedMachine invariants (seeded fuzz)", () => {
     }
   })
 })
+
+describe("feedMachine feed quality", () => {
+  it("applying filters resets the feed and fetches the narrowed channel", async () => {
+    const { sanitizeFilters } = await import("./filters")
+    const [state, effects] = drive(settled(), [
+      {
+        type: "APPLY_FILTERS",
+        filters: sanitizeFilters({ includeTags: ["a"] }, "nhentai"),
+      },
+    ])
+    expect(state.items).toEqual([])
+    expect(effects.map((e) => e.type)).toContain("SAVE_FILTERS_PREF")
+    expect(effects).toContainEqual(
+      expect.objectContaining({
+        type: "FETCH_FIRST",
+        filters: { includeTags: ["a"] },
+      }),
+    )
+    // Seen survives the reset: no repeats across filter changes.
+    expect(state.seen.has(1)).toBe(true)
+  })
+
+  it("popular window resets only in popular mode; random just persists", async () => {
+    const [randomState, randomEffects] = drive(settled(), [
+      { type: "SET_POPULAR_WINDOW", popularWindow: "month" },
+    ])
+    expect(randomState.items).toHaveLength(5)
+    expect(randomState.filtersBySource.nhentai.popularWindow).toBe("month")
+    expect(randomEffects.map((e) => e.type)).toEqual(["SAVE_FILTERS_PREF"])
+
+    const [popular] = drive(settled(), [{ type: "SWITCH_MODE", popular: true }])
+    const [windowed, effects] = drive(popular, [
+      { type: "SET_POPULAR_WINDOW", popularWindow: "month" },
+    ])
+    expect(windowed.items).toEqual([])
+    expect(effects).toContainEqual(
+      expect.objectContaining({
+        type: "FETCH_FIRST",
+        mode: "popular",
+        popularWindow: "month",
+      }),
+    )
+  })
+
+  it("more-like-this seeds similarity; mode switch and clear exit it", () => {
+    const [similar, effects] = drive(settled(), [
+      { type: "MORE_LIKE_THIS", id: 3 },
+    ])
+    expect(similar.similarTo).toEqual({ id: 3 })
+    expect(similar.items).toEqual([])
+    expect(effects).toContainEqual(
+      expect.objectContaining({
+        type: "FETCH_FIRST",
+        similarTo: { id: 3 },
+      }),
+    )
+    // Same-mode tap exits the seed instead of being a no-op.
+    const [exited] = drive(similar, [{ type: "SWITCH_MODE", popular: false }])
+    expect(exited.similarTo).toBeNull()
+    const [cleared] = drive(similar, [{ type: "CLEAR_SIMILAR" }])
+    expect(cleared.similarTo).toBeNull()
+  })
+
+  it("filters are preserved per source across switches", async () => {
+    const { sanitizeFilters } = await import("./filters")
+    let [state] = drive(settled(), [
+      {
+        type: "APPLY_FILTERS",
+        filters: sanitizeFilters({ includeTags: ["a"] }, "nhentai"),
+      },
+    ])
+    ;[state] = drive(state, [
+      { type: "SWITCH_SOURCE", source: "hanime", scrollTop: 0 },
+    ])
+    expect(state.filtersBySource.nhentai.filters.includeTags).toEqual(["a"])
+    expect(state.filtersBySource.hanime.filters.includeTags).toEqual([])
+    ;[state] = drive(state, [
+      { type: "SWITCH_SOURCE", source: "nhentai", scrollTop: 0 },
+    ])
+    expect(state.filtersBySource.nhentai.filters.includeTags).toEqual(["a"])
+  })
+
+  it("exhausted on a narrowed channel is flagged for Edit/Clear", async () => {
+    const { feedExhaustedWithFilters, } = await import("./feedMachine")
+    const { sanitizeFilters } = await import("./filters")
+    const [filtered] = drive(settled(), [
+      {
+        type: "APPLY_FILTERS",
+        filters: sanitizeFilters({ includeTags: ["zzz"] }, "nhentai"),
+      },
+    ])
+    const cycle = filtered.cycle as Extract<
+      typeof filtered.cycle,
+      { kind: "running" }
+    >
+    const [exhaustedState] = drive(filtered, [
+      {
+        type: "CYCLE_FIRST_RESOLVED",
+        cycleId: cycle.cycleId,
+        gen: cycle.gen,
+        result: { kind: "exhausted" },
+      },
+    ])
+    expect(feedExhaustedWithFilters(exhaustedState)).toBe(true)
+    // Unfiltered exhaustion is not the filters empty state.
+    const [plain] = drive(start(), [{ type: "MOUNT" }])
+    const plainCycle = plain.cycle as Extract<
+      typeof plain.cycle,
+      { kind: "running" }
+    >
+    const [plainExhausted] = drive(plain, [
+      {
+        type: "CYCLE_FIRST_RESOLVED",
+        cycleId: plainCycle.cycleId,
+        gen: plainCycle.gen,
+        result: { kind: "exhausted" },
+      },
+    ])
+    expect(feedExhaustedWithFilters(plainExhausted)).toBe(false)
+  })
+})

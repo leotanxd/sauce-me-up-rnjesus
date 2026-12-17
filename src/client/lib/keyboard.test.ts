@@ -65,3 +65,17 @@ describe("shouldIgnoreArrowKeys", () => {
     expect(shouldIgnoreArrowKeys(keyEvent(document))).toBe(false)
   })
 })
+
+describe("shouldIgnoreFeedShortcuts", () => {
+  it("matches the arrow guard for F/M shortcuts", async () => {
+    const { shouldIgnoreFeedShortcuts } = await import("./keyboard")
+    expect(shouldIgnoreFeedShortcuts(keyEvent(el("input")))).toBe(true)
+    expect(shouldIgnoreFeedShortcuts(keyEvent(document.body))).toBe(false)
+    expect(
+      shouldIgnoreFeedShortcuts(keyEvent(document.body, { metaKey: true })),
+    ).toBe(true)
+    expect(
+      shouldIgnoreFeedShortcuts(keyEvent(el("button", "sauce-swipe-layer"))),
+    ).toBe(false)
+  })
+})

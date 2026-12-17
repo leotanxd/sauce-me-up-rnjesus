@@ -5,6 +5,21 @@ import type {
   FeedState as FeedPageState,
 } from "../../shared/api-types"
 import { BUFFER_TARGET, HISTORY_KEEP, PREFETCH_ATTEMPTS } from "./config"
+import {
+  channelKey,
+  defaultFiltersBySource,
+  effectivePopularWindow,
+  isNarrowedChannel,
+  sanitizeFilters,
+  sanitizePopularWindow,
+  toWireFilters,
+  type ChannelIdentity,
+  type FeedFilters,
+  type FeedFiltersWire,
+  type FiltersBySource,
+  type PopularWindow,
+  type SimilarTo,
+} from "./filters"
 import type { SeenLists } from "./seenSauce"
 
 /**
@@ -61,12 +76,20 @@ export interface CachedFeed {
   activeIndex: number
   popular: boolean
   scrollTop: number
+  /** Channel identity the cached items belong to; a cache whose
+   * key no longer matches the source's current filters/window/
+   * similar identity is stale and must not be restored. */
+  channelKey: string
+  similarTo: SimilarTo | null
 }
 
 export interface PendingSwitch {
   source: FeedSource
   popular: boolean
   promiseId: number
+  /** Identity of the prefetched channel; consumed only by a
+   * switch landing on exactly that channel. */
+  channelKey: string
 }
 
 export interface FeedMachineState {
@@ -76,6 +99,12 @@ export interface FeedMachineState {
   gen: number
   source: FeedSource
   popular: boolean
+  /** Per-source filters + popular window (persisted); the active
+   * source's entry is part of the channel identity. */
+  filtersBySource: FiltersBySource
+  /** More-like-this seed for the active channel, or null. Forces
+   * the similarity channel server-side; filters still apply. */
+  similarTo: SimilarTo | null
   items: FeedItem[]
   activeIndex: number
   /** Seen IDs for the active channel (source + mode). */
@@ -136,9 +165,21 @@ export type FeedEvent =
   | { type: "PREFETCH_SOURCE"; source: FeedSource }
   | { type: "SWITCH_SOURCE"; source: FeedSource; scrollTop: number }
   | { type: "CANCEL_PENDING_SWITCH" }
+  | { type: "APPLY_FILTERS"; filters: FeedFilters }
+  | { type: "SET_POPULAR_WINDOW"; popularWindow: PopularWindow }
+  | { type: "MORE_LIKE_THIS"; id: number }
+  | { type: "CLEAR_SIMILAR" }
+
+/** The narrowed-channel fields a fetch effect carries to the API
+ * client; all absent on the default channel. */
+export interface FetchChannelFields {
+  filters?: FeedFiltersWire
+  popularWindow?: PopularWindow
+  similarTo?: SimilarTo
+}
 
 export type FeedEffect =
-  | {
+  | ({
       type: "FETCH_FIRST"
       cycleId: number
       gen: number
@@ -146,8 +187,8 @@ export type FeedEffect =
       mode: FeedMode
       excludeIds: number[]
       promiseId?: number
-    }
-  | {
+    } & FetchChannelFields)
+  | ({
       type: "FETCH_BATCH"
       cycleId: number
       gen: number
@@ -155,20 +196,21 @@ export type FeedEffect =
       mode: FeedMode
       n: number
       excludeIds: number[]
-    }
+    } & FetchChannelFields)
   | { type: "ABORT_CYCLE"; cycleId: number }
-  | {
+  | ({
       type: "START_SWITCH_PREFETCH"
       promiseId: number
       source: FeedSource
       mode: FeedMode
       excludeIds: number[]
-    }
+    } & FetchChannelFields)
   | { type: "ABORT_SWITCH_PREFETCH"; promiseId: number }
   | { type: "SCHEDULE_WAIT"; gen: number; seconds: number }
   | { type: "CLEAR_WAIT" }
   | { type: "PERSIST_SEEN"; lists: SeenLists }
   | { type: "SAVE_SOURCE_PREF"; source: FeedSource }
+  | { type: "SAVE_FILTERS_PREF"; record: FiltersBySource }
   | { type: "SCROLL_TO"; top: number }
   | { type: "TRIM_SCROLL_COMPENSATION"; cards: number }
 
@@ -188,6 +230,7 @@ export function initialFeedState(init: {
   source: FeedSource
   seenLists: SeenLists
   bufferTarget?: number
+  filtersBySource?: FiltersBySource
 }): FeedMachineState {
   return {
     status: { kind: "initial" },
@@ -195,6 +238,8 @@ export function initialFeedState(init: {
     gen: 0,
     source: init.source,
     popular: false,
+    filtersBySource: init.filtersBySource ?? defaultFiltersBySource(),
+    similarTo: null,
     items: [],
     activeIndex: 0,
     seen: new Set(init.seenLists[init.source].random),
@@ -236,6 +281,55 @@ export function feedWaitSeconds(state: FeedMachineState): number | null {
 
 export function feedLoadingMore(state: FeedMachineState): boolean {
   return state.cycle.kind === "running"
+}
+
+/** The active channel's identity (source/mode/filters/window/seed). */
+export function currentIdentity(state: FeedMachineState): ChannelIdentity {
+  const entry = state.filtersBySource[state.source]
+  return {
+    source: state.source,
+    mode: modeOf(state.popular),
+    filters: entry.filters,
+    popularWindow: entry.popularWindow,
+    similarTo: state.similarTo,
+  }
+}
+
+/** Exhausted on a narrowed channel: the empty state offers
+ * Edit/Clear filters instead of the generic retry. */
+export function feedExhaustedWithFilters(state: FeedMachineState): boolean {
+  return (
+    state.status.kind === "exhausted" &&
+    isNarrowedChannel(currentIdentity(state))
+  )
+}
+
+/** Wire fields for a channel identity; empty on the default
+ * channel so fetch effects stay byte-identical to before. */
+function fetchFields(identity: ChannelIdentity): FetchChannelFields {
+  const fields: FetchChannelFields = {}
+  const filters = toWireFilters(identity.filters, identity.source)
+  if (filters) fields.filters = filters
+  const popularWindow = effectivePopularWindow(identity)
+  if (popularWindow) fields.popularWindow = popularWindow
+  if (identity.similarTo) fields.similarTo = identity.similarTo
+  return fields
+}
+
+function identityFor(
+  state: FeedMachineState,
+  source: FeedSource,
+  popular: boolean,
+  similarTo: SimilarTo | null,
+): ChannelIdentity {
+  const entry = state.filtersBySource[source]
+  return {
+    source,
+    mode: modeOf(popular),
+    filters: entry.filters,
+    popularWindow: entry.popularWindow,
+    similarTo,
+  }
 }
 
 // ---- Internals ----
@@ -342,6 +436,7 @@ function maybeStartCycle(
       mode: modeOf(state.popular),
       excludeIds: excludeIdsFor(state, state.source, state.popular),
       promiseId,
+      ...fetchFields(currentIdentity(state)),
     })
   } else {
     effects.push({
@@ -355,6 +450,7 @@ function maybeStartCycle(
         state.bufferTarget - bufferAhead(state),
       ),
       excludeIds: excludeIdsFor(state, state.source, state.popular),
+      ...fetchFields(currentIdentity(state)),
     })
   }
   return [next, effects]
@@ -400,11 +496,11 @@ function startPendingSwitch(
   state: FeedMachineState,
   source: FeedSource,
   popular: boolean,
+  similarTo: SimilarTo | null,
 ): [FeedMachineState, FeedEffect[]] {
-  if (
-    state.pendingSwitch?.source === source &&
-    state.pendingSwitch?.popular === popular
-  ) {
+  const identity = identityFor(state, source, popular, similarTo)
+  const key = channelKey(identity)
+  if (state.pendingSwitch?.channelKey === key) {
     return [state, []]
   }
   const effects: FeedEffect[] = []
@@ -421,11 +517,12 @@ function startPendingSwitch(
     source,
     mode: modeOf(popular),
     excludeIds: excludeIdsFor(state, source, popular),
+    ...fetchFields(identity),
   })
   return [
     {
       ...state,
-      pendingSwitch: { source, popular, promiseId },
+      pendingSwitch: { source, popular, promiseId, channelKey: key },
       nextPromiseId: promiseId + 1,
     },
     effects,
@@ -458,8 +555,7 @@ function landSwitch(
   }
   effects.push({ type: "CLEAR_WAIT" })
   const pending =
-    state.pendingSwitch?.source === state.source &&
-    state.pendingSwitch?.popular === state.popular
+    state.pendingSwitch?.channelKey === channelKey(currentIdentity(state))
       ? state.pendingSwitch
       : null
   let next: FeedMachineState = {
@@ -491,6 +587,51 @@ function isStale(
     state.cycle.gen !== gen ||
     gen !== state.gen
   )
+}
+
+/**
+ * Shared channel reset for mode/filter/window/similar changes:
+ * stash seen, drop the items, restart from the top of the new
+ * channel. landSwitch aborts the old cycle, bumps the generation,
+ * and consumes a pending prefetch only when it targeted exactly
+ * this channel identity.
+ */
+function resetChannel(
+  state: FeedMachineState,
+  patch: Partial<FeedMachineState>,
+  extraEffects: FeedEffect[] = [],
+): [FeedMachineState, FeedEffect[]] {
+  const stashed = stashSeen(state)
+  const next: FeedMachineState = {
+    ...stashed,
+    ...patch,
+    status: { kind: "initial" },
+    items: [],
+    activeIndex: 0,
+  }
+  next.seen = new Set(
+    stashed.seenLists[next.source][modeOf(next.popular)],
+  )
+  const effects: FeedEffect[] = [
+    { type: "PERSIST_SEEN", lists: stashed.seenLists },
+    ...extraEffects,
+    { type: "SCROLL_TO", top: 0 },
+  ]
+  return landSwitch(next, effects)
+}
+
+/** The cached feed for a source, only when its channel identity
+ * still matches that source's current filters/window/seed. */
+function validCache(
+  state: FeedMachineState,
+  source: FeedSource,
+): CachedFeed | undefined {
+  const cached = state.sourceCache.get(source)
+  if (!cached) return undefined
+  const key = channelKey(
+    identityFor(state, source, cached.popular, cached.similarTo),
+  )
+  return cached.channelKey === key ? cached : undefined
 }
 
 export function transition(
@@ -594,6 +735,7 @@ export function transition(
               source: state.source,
               mode: modeOf(state.popular),
               excludeIds: excludeIdsFor(state, state.source, state.popular),
+              ...fetchFields(currentIdentity(state)),
             },
           ],
         ]
@@ -626,6 +768,7 @@ export function transition(
           appendedState.source,
           appendedState.popular,
         ),
+        ...fetchFields(currentIdentity(appendedState)),
       })
       return [{ ...appendedState, cycle: refillCycle }, effects]
     }
@@ -670,6 +813,7 @@ export function transition(
             appendedState.source,
             appendedState.popular,
           ),
+          ...fetchFields(currentIdentity(appendedState)),
         })
         return [
           {
@@ -740,39 +884,36 @@ export function transition(
     }
 
     case "PREFETCH_MODE": {
-      if (event.popular === state.popular) return [state, []]
-      return startPendingSwitch(state, state.source, event.popular)
+      // Same mode with no similarity seed: nothing to prefetch.
+      // With a seed active, the prefetch targets the plain mode
+      // channel the switch will exit to.
+      if (event.popular === state.popular && state.similarTo === null) {
+        return [state, []]
+      }
+      return startPendingSwitch(state, state.source, event.popular, null)
     }
 
     case "SWITCH_MODE": {
-      if (event.popular === state.popular) {
+      if (event.popular === state.popular && state.similarTo === null) {
         const effects: FeedEffect[] = []
         return [cancelPendingSwitch(state, effects), effects]
       }
-      const stashed = stashSeen(state)
-      const effects: FeedEffect[] = [
-        { type: "PERSIST_SEEN", lists: stashed.seenLists },
-        { type: "SCROLL_TO", top: 0 },
-      ]
-      const next: FeedMachineState = {
-        ...stashed,
-        status: { kind: "initial" },
-        popular: event.popular,
-        items: [],
-        activeIndex: 0,
-        seen: new Set(
-          stashed.seenLists[state.source][modeOf(event.popular)],
-        ),
-      }
-      return landSwitch(next, effects)
+      // Random/Popular always exits more-like-this, even when the
+      // tapped mode is the one already showing.
+      return resetChannel(state, { popular: event.popular, similarTo: null })
     }
 
     case "PREFETCH_SOURCE": {
       if (event.source === state.source) return [state, []]
-      const cached = state.sourceCache.get(event.source)
+      const cached = validCache(state, event.source)
       // A cached feed restores instantly; no fetch needed.
       if ((cached?.items.length ?? 0) > 0) return [state, []]
-      return startPendingSwitch(state, event.source, cached?.popular ?? false)
+      return startPendingSwitch(
+        state,
+        event.source,
+        cached?.popular ?? false,
+        cached?.similarTo ?? null,
+      )
     }
 
     case "SWITCH_SOURCE": {
@@ -787,8 +928,10 @@ export function transition(
         activeIndex: state.activeIndex,
         popular: state.popular,
         scrollTop: event.scrollTop,
+        channelKey: channelKey(currentIdentity(state)),
+        similarTo: state.similarTo,
       })
-      const cached = sourceCache.get(event.source)
+      const cached = validCache({ ...state, sourceCache }, event.source)
       const popular = cached?.popular ?? false
       const items = cached?.items ?? []
       const effects: FeedEffect[] = [
@@ -801,6 +944,7 @@ export function transition(
         status: items.length > 0 ? { kind: "ready" } : { kind: "initial" },
         source: event.source,
         popular,
+        similarTo: cached?.similarTo ?? null,
         items,
         activeIndex: cached?.activeIndex ?? 0,
         seen: new Set(stashed.seenLists[event.source][modeOf(popular)]),
@@ -812,6 +956,59 @@ export function transition(
     case "CANCEL_PENDING_SWITCH": {
       const effects: FeedEffect[] = []
       return [cancelPendingSwitch(state, effects), effects]
+    }
+
+    case "APPLY_FILTERS": {
+      // An explicit apply always starts a fresh session for the
+      // (possibly unchanged) filter set — from the exhausted
+      // state that is the retry the user asked for. The seed
+      // survives: filters apply on top of more-like-this.
+      const filters = sanitizeFilters(event.filters, state.source)
+      const record: FiltersBySource = {
+        ...state.filtersBySource,
+        [state.source]: { ...state.filtersBySource[state.source], filters },
+      }
+      return resetChannel(state, { filtersBySource: record }, [
+        { type: "SAVE_FILTERS_PREF", record },
+      ])
+    }
+
+    case "SET_POPULAR_WINDOW": {
+      // Hanime has no window UI; ignore rather than split its
+      // channel on a control it never showed.
+      if (state.source !== "nhentai") return [state, []]
+      const popularWindow = sanitizePopularWindow(event.popularWindow)
+      if (popularWindow === state.filtersBySource.nhentai.popularWindow) {
+        return [state, []]
+      }
+      const record: FiltersBySource = {
+        ...state.filtersBySource,
+        nhentai: { ...state.filtersBySource.nhentai, popularWindow },
+      }
+      // In random mode the window is inert until Popular is
+      // picked: persist it without disturbing the feed.
+      if (!state.popular || state.similarTo !== null) {
+        return [
+          { ...state, filtersBySource: record },
+          [{ type: "SAVE_FILTERS_PREF", record }],
+        ]
+      }
+      return resetChannel(state, { filtersBySource: record }, [
+        { type: "SAVE_FILTERS_PREF", record },
+      ])
+    }
+
+    case "MORE_LIKE_THIS": {
+      if (!Number.isInteger(event.id) || event.id <= 0) return [state, []]
+      if (state.similarTo?.id === event.id) return [state, []]
+      // The seed itself is already in the seen set (it was served
+      // in this feed), so the client dedupe also excludes it.
+      return resetChannel(state, { similarTo: { id: event.id } })
+    }
+
+    case "CLEAR_SIMILAR": {
+      if (state.similarTo === null) return [state, []]
+      return resetChannel(state, { similarTo: null })
     }
   }
 }

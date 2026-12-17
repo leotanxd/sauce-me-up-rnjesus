@@ -33,7 +33,7 @@ test("switch source to hanime, scroll catalogue, tap opens hanime.tv", async ({
     card.getByRole("button", { name: "Reveal poster" }),
   ).toBeVisible();
   await expect(card.getByText(/Stub Video \d+/).first()).toBeVisible();
-  await expect(card.getByRole("link", { name: "▶ Watch" })).toHaveAttribute(
+  await expect(card.getByRole("link", { name: /Watch on hanime\.tv/ })).toHaveAttribute(
     "href",
     /^https:\/\/hanime\.tv\/videos\/hentai\/stub-video-\d+$/,
   );

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import type { FeedSource } from "../../shared/api-types"
 import { SOURCES } from "../lib/source"
-import { PILL_BASE } from "./ui/PillButton"
+import { onPressHaptic, PILL_BASE, PRESS } from "./ui/PillButton"
 
 type Props = {
   source: FeedSource
@@ -49,7 +49,7 @@ export default function SourceSwitcher({ source, onSwitch }: Props) {
   }
 
   return (
-    <div className="ui-zoom fixed top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] z-30">
+    <div className="ui-zoom fixed top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] max-[479px]:left-[max(0.5rem,env(safe-area-inset-left))] z-30">
       <button
         ref={pillRef}
         type="button"
@@ -57,7 +57,8 @@ export default function SourceSwitcher({ source, onSwitch }: Props) {
         aria-expanded={open}
         aria-label={`Source: ${current.label}. Switch source`}
         onClick={() => setOpen((value) => !value)}
-        className={`${PILL_BASE} backdrop-blur flex min-h-12 items-center gap-1 px-4 py-3 text-base font-medium transition-colors duration-150 sm:px-5 sm:py-4`}
+        onPointerDown={onPressHaptic}
+        className={`${PILL_BASE} backdrop-blur flex min-h-12 items-center gap-1 max-[479px]:gap-0.5 px-4 py-3 max-[479px]:px-2 max-[479px]:text-[13px] text-base font-medium sm:px-5 sm:py-4`}
       >
         {current.label}
         <span aria-hidden="true" className="text-sm">
@@ -81,7 +82,8 @@ export default function SourceSwitcher({ source, onSwitch }: Props) {
               role="menuitemradio"
               aria-checked={entry.id === source}
               onClick={() => select(entry.id)}
-              className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-3 text-left transition-colors duration-150 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              onPointerDown={onPressHaptic}
+              className={`${PRESS} flex min-h-12 w-full items-center justify-between gap-3 rounded-xl px-3 py-3 text-left hover:bg-white/10 ${entry.id === source ? "bg-ember/15" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember`}
             >
               <span>
                 <span className="block text-base font-medium text-white">

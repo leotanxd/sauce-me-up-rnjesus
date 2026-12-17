@@ -1,11 +1,20 @@
 import type {
   FeedCreateOut,
+  FeedCreateRequest,
   FeedItem,
   FeedMode,
   FeedPageOut,
   FeedSource,
   FeedState,
+  PopularWindow,
 } from "../../shared/api-types"
+import {
+  sanitizeFilters,
+  sanitizePopularWindow,
+  toWireFilters,
+  type FeedFiltersWire,
+  type SimilarTo,
+} from "./filters"
 import {
   BATCH_SIZE,
   COLD_START_TIMEOUT_MS,
@@ -340,12 +349,22 @@ export async function fetchSauceBatch(
 //   (the legacy call retries with its own policy; the next refill
 //   may find sessions working again). Aborts never fall back.
 
-export type FeedFirstResult =
-  | { kind: "item"; item: FeedItem }
-  | { kind: "waiting"; seconds: number }
-  | { kind: "exhausted" }
+/** Server echoes of the narrowed-channel fields actually applied
+ * (present only when the create request carried them). */
+export interface FeedEchoes {
+  appliedFilters?: FeedFiltersWire
+  popularWindow?: PopularWindow
+  similarTo?: SimilarTo
+}
 
-export interface FeedBatchResult {
+export type FeedFirstResult = FeedEchoes &
+  (
+    | { kind: "item"; item: FeedItem }
+    | { kind: "waiting"; seconds: number }
+    | { kind: "exhausted" }
+  )
+
+export interface FeedBatchResult extends FeedEchoes {
   items: FeedItem[]
   state: FeedState
   retryAfterSeconds?: number
@@ -357,6 +376,36 @@ export interface FeedFetchArgs {
   /** Seen + current IDs, for seeding a (re)created session. */
   excludeIds: number[]
   signal?: AbortSignal
+  /** Narrowed-channel fields (feed quality); absent on the
+   * default channel. When any is present the legacy routes must
+   * not serve the request — see FeedFiltersUnavailable. */
+  filters?: FeedFiltersWire
+  popularWindow?: PopularWindow
+  similarTo?: SimilarTo
+}
+
+/**
+ * A narrowed channel (filters / popular window / more-like-this)
+ * cannot be served: feed sessions are unavailable and the legacy
+ * /next+/batch routes cannot honour the narrowing, so serving
+ * them would silently lie to the UI. Surfaced as an explicit
+ * error instead of an unfiltered fallback.
+ */
+export class FeedFiltersUnavailable extends Error {
+  constructor() {
+    super(
+      "Filtered feed is unavailable right now. Clear filters or try again.",
+    )
+    this.name = "FeedFiltersUnavailable"
+  }
+}
+
+function isNarrowed(args: FeedFetchArgs): boolean {
+  return (
+    (args.filters !== undefined && Object.keys(args.filters).length > 0) ||
+    args.popularWindow !== undefined ||
+    args.similarTo !== undefined
+  )
 }
 
 const FEED_SESSION_KEY_PREFIX = "sauce-feed-session:"
@@ -375,16 +424,27 @@ interface StoredFeedSession {
   nextCursor: number
 }
 
-function sessionKey(source: FeedSource, mode: FeedMode): string {
-  return `${FEED_SESSION_KEY_PREFIX}${source}:${mode}`
+/**
+ * Stored-session key per channel identity. The default channel
+ * keeps the historic `source:mode` key; a narrowed channel gets
+ * its wire shape appended, so filtered and unfiltered sessions
+ * never page each other's queues.
+ */
+function sessionKey(args: FeedFetchArgs): string {
+  const base = `${FEED_SESSION_KEY_PREFIX}${args.source}:${args.mode}`
+  if (!isNarrowed(args)) return base
+  return `${base}:${JSON.stringify({
+    filters: args.filters,
+    popularWindow: args.popularWindow,
+    similarTo: args.similarTo,
+  })}`
 }
 
 function loadStoredSession(
-  source: FeedSource,
-  mode: FeedMode,
+  args: FeedFetchArgs,
 ): StoredFeedSession | null {
   try {
-    const raw = window.sessionStorage.getItem(sessionKey(source, mode))
+    const raw = window.sessionStorage.getItem(sessionKey(args))
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<StoredFeedSession>
     if (
@@ -404,13 +464,12 @@ function loadStoredSession(
 }
 
 function storeSession(
-  source: FeedSource,
-  mode: FeedMode,
+  args: FeedFetchArgs,
   session: StoredFeedSession,
 ): void {
   try {
     window.sessionStorage.setItem(
-      sessionKey(source, mode),
+      sessionKey(args),
       JSON.stringify(session),
     )
   } catch {
@@ -419,9 +478,9 @@ function storeSession(
   }
 }
 
-function clearStoredSession(source: FeedSource, mode: FeedMode): void {
+function clearStoredSession(args: FeedFetchArgs): void {
   try {
-    window.sessionStorage.removeItem(sessionKey(source, mode))
+    window.sessionStorage.removeItem(sessionKey(args))
   } catch {
     // Non-fatal, as above.
   }
@@ -452,7 +511,13 @@ async function readJsonSafe(res: Response): Promise<unknown> {
 function parseFeedPage(
   data: unknown,
   path: string,
-): { items: FeedItem[]; nextCursor: number; state: FeedState; retryAfterSeconds?: number } {
+  source: FeedSource,
+): {
+  items: FeedItem[]
+  nextCursor: number
+  state: FeedState
+  retryAfterSeconds?: number
+} & FeedEchoes {
   const page = data as Partial<FeedPageOut> | null
   if (
     !page ||
@@ -469,7 +534,8 @@ function parseFeedPage(
     const item = (card as { item?: FeedItem })?.item
     if (item && typeof item.id === "number") items.push(item)
   }
-  return {
+  const echoes = data as Partial<FeedCreateOut>
+  const result: ReturnType<typeof parseFeedPage> = {
     items,
     nextCursor: page.nextCursor,
     state: page.state,
@@ -478,6 +544,23 @@ function parseFeedPage(
         ? page.retryAfterSeconds
         : undefined,
   }
+  if (echoes.appliedFilters !== undefined) {
+    result.appliedFilters = toWireFilters(
+      sanitizeFilters(echoes.appliedFilters, source),
+      source,
+    )
+  }
+  if (echoes.popularWindow !== undefined) {
+    result.popularWindow = sanitizePopularWindow(echoes.popularWindow)
+  }
+  if (
+    echoes.similarTo &&
+    Number.isInteger(echoes.similarTo.id) &&
+    echoes.similarTo.id > 0
+  ) {
+    result.similarTo = { id: echoes.similarTo.id }
+  }
+  return result
 }
 
 async function createFeedSession(
@@ -486,42 +569,52 @@ async function createFeedSession(
 ): Promise<FeedBatchResult> {
   let res: Response
   try {
+    const body: FeedCreateRequest = {
+      source: args.source,
+      mode: args.mode,
+      n,
+      excludeIds: args.excludeIds,
+    }
+    if (args.filters && Object.keys(args.filters).length > 0) {
+      body.filters = args.filters
+    }
+    if (args.popularWindow) body.popularWindow = args.popularWindow
+    if (args.similarTo) body.similarTo = args.similarTo
     res = await apiFetch("/api/feed", undefined, args.signal, {
       method: "POST",
-      body: {
-        source: args.source,
-        mode: args.mode,
-        n,
-        excludeIds: args.excludeIds,
-      },
+      body,
       retry: false,
     })
   } catch (error) {
     if (isAbort(error)) throw error
     if (error instanceof TypeError) {
       // Network failure on create: legacy for this call (its own
-      // retries/demo fallback apply); sessions stay enabled.
+      // retries/demo fallback apply); sessions stay enabled. A
+      // narrowed channel has no honest legacy route: explicit
+      // error instead of unfiltered results.
+      if (isNarrowed(args)) throw new FeedFiltersUnavailable()
       throw new FeedSessionsUnavailable()
     }
     throw error
   }
   if (res.status === 503 || res.status === 404) {
     feedSessionsDisabled = true
+    if (isNarrowed(args)) throw new FeedFiltersUnavailable()
     throw new FeedSessionsUnavailable()
   }
   if (!res.ok) {
     throw new ApiError(res.status, "/api/feed", retryAfterSeconds(res))
   }
   const data = (await readJsonSafe(res)) as Partial<FeedCreateOut> | null
-  const page = parseFeedPage(data, "/api/feed")
+  const page = parseFeedPage(data, "/api/feed", args.source)
   if (typeof data?.feedId !== "string" || data.feedId.length === 0) {
     throw new ApiError(502, "/api/feed")
   }
   if (page.state === "exhausted") {
     // Retry must create a fresh session, not re-page a drained one.
-    clearStoredSession(args.source, args.mode)
+    clearStoredSession(args)
   } else {
-    storeSession(args.source, args.mode, {
+    storeSession(args, {
       feedId: data.feedId,
       nextCursor: page.nextCursor,
     })
@@ -530,6 +623,9 @@ async function createFeedSession(
     items: page.items,
     state: page.state,
     retryAfterSeconds: page.retryAfterSeconds,
+    appliedFilters: page.appliedFilters,
+    popularWindow: page.popularWindow,
+    similarTo: page.similarTo,
   }
 }
 
@@ -550,15 +646,15 @@ async function pageFeedSession(
     if (body && body.code !== undefined && body.code !== "feed_session_expired") {
       throw new ApiError(410, path)
     }
-    clearStoredSession(args.source, args.mode)
+    clearStoredSession(args)
     throw new FeedSessionExpired()
   }
   if (!res.ok) throw new ApiError(res.status, path, retryAfterSeconds(res))
-  const page = parseFeedPage(await readJsonSafe(res), path)
+  const page = parseFeedPage(await readJsonSafe(res), path, args.source)
   if (page.state === "exhausted") {
-    clearStoredSession(args.source, args.mode)
+    clearStoredSession(args)
   } else {
-    storeSession(args.source, args.mode, {
+    storeSession(args, {
       feedId: session.feedId,
       nextCursor: page.nextCursor,
     })
@@ -567,6 +663,9 @@ async function pageFeedSession(
     items: page.items,
     state: page.state,
     retryAfterSeconds: page.retryAfterSeconds,
+    appliedFilters: page.appliedFilters,
+    popularWindow: page.popularWindow,
+    similarTo: page.similarTo,
   }
 }
 
@@ -580,8 +679,11 @@ async function fetchFeedPage(
   args: FeedFetchArgs,
   n: number,
 ): Promise<FeedBatchResult> {
-  if (feedSessionsDisabled) throw new FeedSessionsUnavailable()
-  const stored = loadStoredSession(args.source, args.mode)
+  if (feedSessionsDisabled) {
+    if (isNarrowed(args)) throw new FeedFiltersUnavailable()
+    throw new FeedSessionsUnavailable()
+  }
+  const stored = loadStoredSession(args)
   if (!stored) return createFeedSession(args, n)
   try {
     return await pageFeedSession(args, stored, n)
@@ -607,11 +709,19 @@ export async function fetchFeedFirst(
 ): Promise<FeedFirstResult> {
   try {
     const page = await fetchFeedPage(args, 1)
-    if (page.items.length > 0) return { kind: "item", item: page.items[0] }
-    if (page.state === "exhausted") return { kind: "exhausted" }
+    const echoes: FeedEchoes = {
+      appliedFilters: page.appliedFilters,
+      popularWindow: page.popularWindow,
+      similarTo: page.similarTo,
+    }
+    if (page.items.length > 0) {
+      return { kind: "item", item: page.items[0], ...echoes }
+    }
+    if (page.state === "exhausted") return { kind: "exhausted", ...echoes }
     return {
       kind: "waiting",
       seconds: page.retryAfterSeconds ?? DEFAULT_FEED_WAIT_SECONDS,
+      ...echoes,
     }
   } catch (error) {
     if (error instanceof FeedSessionsUnavailable) {

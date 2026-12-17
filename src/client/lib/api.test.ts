@@ -718,3 +718,131 @@ describe("feed-session client", () => {
     })
   })
 })
+
+describe("feed-session client narrowed channels", () => {
+  const item = (id: number) => ({
+    id,
+    title: `Sauce ${id}`,
+    url: `https://nhentai.net/g/${id}/`,
+    firstImageUrl: `https://img.example/${id}.jpg`,
+    pageCount: 5,
+  })
+  const json = (status: number, body: unknown) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    json: async () => body,
+  })
+
+  async function freshApi() {
+    vi.resetModules()
+    window.sessionStorage.clear()
+    return import("./api")
+  }
+
+  const filteredArgs = {
+    source: "nhentai" as const,
+    mode: "popular" as const,
+    excludeIds: [41],
+    filters: { includeTags: ["a"], language: "japanese" },
+    popularWindow: "month" as const,
+  }
+
+  it("sends filters/window in the create body and surfaces echoes", async () => {
+    const api = await freshApi()
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/feed" && init?.method === "POST") {
+        return json(201, {
+          feedId: "filtered-1",
+          source: "nhentai",
+          mode: "popular",
+          cards: [{ seq: 0, item: item(1) }],
+          nextCursor: 1,
+          state: "ready",
+          expiresInSeconds: 1800,
+          appliedFilters: { includeTags: ["a"], language: "japanese" },
+          popularWindow: "month",
+        })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const first = await api.fetchFeedFirst(filteredArgs)
+    expect(first).toEqual({
+      kind: "item",
+      item: item(1),
+      appliedFilters: { includeTags: ["a"], language: "japanese" },
+      popularWindow: "month",
+      similarTo: undefined,
+    })
+    const postBody = JSON.parse(
+      (fetchMock.mock.calls[0][1] as RequestInit).body as string,
+    )
+    expect(postBody).toEqual({
+      source: "nhentai",
+      mode: "popular",
+      n: 1,
+      excludeIds: [41],
+      filters: { includeTags: ["a"], language: "japanese" },
+      popularWindow: "month",
+    })
+    // The narrowed session is stored under its own key, not the
+    // default channel's.
+    expect(
+      window.sessionStorage.getItem("sauce-feed-session:nhentai:popular"),
+    ).toBeNull()
+    const keys = Object.keys(window.sessionStorage)
+    expect(keys.some((key) => key.includes("includeTags"))).toBe(true)
+  })
+
+  it("never falls back to legacy when filters are active (503)", async () => {
+    const api = await freshApi()
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      urls.push(url)
+      if (url === "/api/feed") return json(503, { detail: "disabled" })
+      return json(200, item(7))
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(api.fetchFeedFirst(filteredArgs)).rejects.toBeInstanceOf(
+      api.FeedFiltersUnavailable,
+    )
+    expect(urls).toEqual(["/api/feed"])
+    // Sessions now disabled: a narrowed retry errors explicitly
+    // without any fetch, while the default channel may use legacy.
+    await expect(api.fetchFeedFirst(filteredArgs)).rejects.toBeInstanceOf(
+      api.FeedFiltersUnavailable,
+    )
+    expect(urls).toEqual(["/api/feed"])
+    await expect(
+      api.fetchFeedFirst({
+        source: "nhentai",
+        mode: "random",
+        excludeIds: [],
+      }),
+    ).resolves.toEqual({ kind: "item", item: item(7) })
+  })
+
+  it("never falls back to legacy for similarTo on network failure", async () => {
+    const api = await freshApi()
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      urls.push(url)
+      throw new TypeError("fetch failed")
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(
+      api.fetchFeedBatch({
+        source: "hanime",
+        mode: "random",
+        excludeIds: [],
+        similarTo: { id: 9 },
+        n: 2,
+      }),
+    ).rejects.toBeInstanceOf(api.FeedFiltersUnavailable)
+    expect(urls).toEqual(["/api/feed"])
+  })
+})

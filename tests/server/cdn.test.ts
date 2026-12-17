@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { MediaUrlBuilder, pickServer } from "../../src/server/upstream/cdn.js";
+import {
+  CDN_MEASURED_MIN_SAMPLES,
+  CDN_WEIGHT_FLOOR,
+  MediaUrlBuilder,
+  cdnHostKey,
+  cdnHostMetrics,
+  cdnHostWeight,
+  pickServer,
+  recordCdnSample,
+  resetCdnStats,
+  type CdnStatsMap,
+} from "../../src/server/upstream/cdn.js";
 import { FakeClock, deferred, flush } from "./helpers.js";
 
 const IMAGE_SERVERS = [
@@ -272,5 +283,182 @@ describe("CDN config caching and refresh", () => {
     ).rejects.toMatchObject({ kind: "deadline" });
     gate.resolve(config());
     await expect(owner).resolves.toContain("img2");
+  });
+});
+
+describe("measured CDN host selection (phase 1)", () => {
+  function statsWith(
+    entries: Record<string, { latency: number; ok?: boolean; n?: number }>,
+  ): CdnStatsMap {
+    const stats: CdnStatsMap = new Map();
+    for (const [host, { latency, ok = true, n = CDN_MEASURED_MIN_SAMPLES }] of Object.entries(entries)) {
+      for (let i = 0; i < n; i += 1) {
+        recordCdnSample(`https://${host}/galleries/1/thumb.jpg`, latency, ok, stats);
+      }
+    }
+    return stats;
+  }
+
+  it("EWMA tracks latency and error with alpha smoothing", () => {
+    const stats: CdnStatsMap = new Map();
+    recordCdnSample("https://img0.example/a.jpg", 100, true, stats);
+    expect(stats.get("img0.example")).toMatchObject({
+      samples: 1,
+      ewmaLatencyMs: 100,
+      ewmaError: 0,
+    });
+    recordCdnSample("https://img0.example/b.jpg", 200, false, stats);
+    const after = stats.get("img0.example")!;
+    expect(after.samples).toBe(2);
+    expect(after.ewmaLatencyMs).toBeCloseTo(110); // 100 + 0.1*(200-100)
+    expect(after.ewmaError).toBeCloseTo(0.1);
+    // Unparseable / invalid samples are ignored.
+    recordCdnSample("not a url", 10, true, stats);
+    recordCdnSample("https://img1.example/x.jpg", Number.NaN, true, stats);
+    expect(stats.size).toBe(1);
+    expect(cdnHostKey("https://IMG0.Example/x")).toBe("img0.example");
+    expect(cdnHostKey("nope")).toBeNull();
+  });
+
+  it("weights favour fast/reliable hosts and floor slow/erroring ones", () => {
+    const fast = cdnHostWeight({ samples: 10, ewmaLatencyMs: 20, ewmaError: 0 });
+    const slow = cdnHostWeight({ samples: 10, ewmaLatencyMs: 500, ewmaError: 0 });
+    const broken = cdnHostWeight({ samples: 10, ewmaLatencyMs: 20, ewmaError: 1 });
+    expect(fast).toBe(1);
+    expect(slow).toBeLessThan(fast);
+    expect(slow).toBeGreaterThanOrEqual(CDN_WEIGHT_FLOOR);
+    expect(broken).toBeGreaterThanOrEqual(CDN_WEIGHT_FLOOR);
+    expect(broken).toBeLessThan(fast);
+  });
+
+  it("no samples / partial samples / kill switch = exact pure hash", () => {
+    const path = "galleries/9101/1.jpg";
+    const pure = pickServer(IMAGE_SERVERS, path, { measuredEnabled: false });
+    expect(pure).toBe("https://img2.example");
+    // Empty registry.
+    expect(pickServer(IMAGE_SERVERS, path, { stats: new Map() })).toBe(pure);
+    // Only some hosts measured: not comparable yet, pure hash.
+    const partial = statsWith({ "img0.example": { latency: 5 } });
+    expect(pickServer(IMAGE_SERVERS, path, { stats: partial })).toBe(pure);
+    // All measured but below the minimum sample count.
+    const thin = statsWith({
+      "img0.example": { latency: 5, n: 2 },
+      "img1.example": { latency: 5, n: 2 },
+      "img2.example": { latency: 5, n: 2 },
+      "img3.example": { latency: 5, n: 2 },
+    });
+    expect(pickServer(IMAGE_SERVERS, path, { stats: thin })).toBe(pure);
+    // Kill switch beats a fully measured registry.
+    const full = statsWith({
+      "img0.example": { latency: 5 },
+      "img1.example": { latency: 900 },
+      "img2.example": { latency: 900 },
+      "img3.example": { latency: 900 },
+    });
+    expect(
+      pickServer(IMAGE_SERVERS, path, { stats: full, measuredEnabled: false }),
+    ).toBe(pure);
+  });
+
+  it("CDN_MEASURED_ENABLED=0 env kill switch restores pure hash", () => {
+    const stats = statsWith({
+      "img0.example": { latency: 5 },
+      "img1.example": { latency: 900 },
+      "img2.example": { latency: 900 },
+      "img3.example": { latency: 900 },
+    });
+    const previous = process.env.CDN_MEASURED_ENABLED;
+    process.env.CDN_MEASURED_ENABLED = "0";
+    try {
+      for (let i = 0; i < 50; i += 1) {
+        const path = `galleries/${1000 + i}/1.jpg`;
+        expect(pickServer(IMAGE_SERVERS, path, { stats })).toBe(
+          pickServer(IMAGE_SERVERS, path, { measuredEnabled: false }),
+        );
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CDN_MEASURED_ENABLED;
+      else process.env.CDN_MEASURED_ENABLED = previous;
+    }
+  });
+
+  it("weighted rendezvous: deterministic per path, biased to the fast host, floored spread", () => {
+    const stats = statsWith({
+      "img0.example": { latency: 10 },
+      "img1.example": { latency: 800 },
+      "img2.example": { latency: 800 },
+      "img3.example": { latency: 800 },
+    });
+    const counts = new Map<string, number>();
+    for (let i = 0; i < 400; i += 1) {
+      const path = `galleries/${2000 + i}/thumb.jpg`;
+      const first = pickServer(IMAGE_SERVERS, path, { stats });
+      // Same path + same weights = same host (cache affinity).
+      expect(pickServer(IMAGE_SERVERS, path, { stats })).toBe(first);
+      counts.set(first, (counts.get(first) ?? 0) + 1);
+    }
+    // Fast host wins the large majority but slow hosts keep a
+    // floored trickle (they keep producing samples / can recover).
+    expect(counts.get("https://img0.example")!).toBeGreaterThan(280);
+    for (const slow of IMAGE_SERVERS.slice(1)) {
+      expect(counts.get(slow) ?? 0).toBeGreaterThan(0);
+      expect(counts.get(slow) ?? 0).toBeLessThan(60);
+    }
+  });
+
+  it("all hosts erroring falls back to pure hash", () => {
+    const stats = statsWith({
+      "img0.example": { latency: 10, ok: false, n: 50 },
+      "img1.example": { latency: 10, ok: false, n: 50 },
+      "img2.example": { latency: 10, ok: false, n: 50 },
+      "img3.example": { latency: 10, ok: false, n: 50 },
+    });
+    for (let i = 0; i < 50; i += 1) {
+      const path = `galleries/${3000 + i}/1.jpg`;
+      expect(pickServer(IMAGE_SERVERS, path, { stats })).toBe(
+        pickServer(IMAGE_SERVERS, path, { measuredEnabled: false }),
+      );
+    }
+  });
+
+  it("builder honours measured selection; metrics labels are index-only", async () => {
+    const stats = statsWith({
+      "thumb0.example": { latency: 10 },
+      "thumb1.example": { latency: 800 },
+      "thumb2.example": { latency: 800 },
+      "thumb3.example": { latency: 800 },
+    });
+    const builder = new MediaUrlBuilder(
+      {
+        async getJson() {
+          return config();
+        },
+      },
+      { cdnStats: stats },
+    );
+    let fast = 0;
+    for (let i = 0; i < 100; i += 1) {
+      const url = await builder.urlFor(`galleries/${4000 + i}/thumb.jpg`);
+      if (url.startsWith("https://thumb0.example/")) fast += 1;
+    }
+    expect(fast).toBeGreaterThan(70);
+
+    const metrics = cdnHostMetrics(stats);
+    expect(metrics).toHaveLength(4);
+    expect(metrics[0]).toMatchObject({ hostIndex: 0, samples: CDN_MEASURED_MIN_SAMPLES });
+    expect(JSON.stringify(metrics)).not.toContain("example");
+  });
+
+  it("global registry reset restores pure-hash behaviour", () => {
+    resetCdnStats();
+    for (const host of ["img0", "img1", "img2", "img3"]) {
+      for (let i = 0; i < CDN_MEASURED_MIN_SAMPLES; i += 1) {
+        recordCdnSample(`https://${host}.example/x.jpg`, host === "img0" ? 5 : 900, true);
+      }
+    }
+    resetCdnStats();
+    expect(pickServer(IMAGE_SERVERS, "galleries/9101/1.jpg")).toBe(
+      "https://img2.example",
+    );
   });
 });

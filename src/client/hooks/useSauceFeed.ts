@@ -8,12 +8,21 @@ import {
 import type { FeedSource } from "../../shared/api-types"
 import {
   ApiError,
+  FeedFiltersUnavailable,
   fetchFeedBatch,
   fetchFeedFirst,
   type FeedFirstResult,
 } from "../lib/api"
 import {
+  defaultFilters,
+  loadFilters,
+  saveFilters,
+  type FeedFilters,
+  type PopularWindow,
+} from "../lib/filters"
+import {
   feedError,
+  feedExhaustedWithFilters,
   feedLoadingMore,
   feedWaitSeconds,
   initialFeedState,
@@ -74,6 +83,7 @@ export function useSauceFeed() {
       source: loadSource(),
       seenLists: loadSeen(),
       bufferTarget: Math.min(BUFFER_TARGET, cap),
+      filtersBySource: loadFilters(),
     })
   })
   const stateRef = useRef(state)
@@ -118,6 +128,9 @@ export function useSauceFeed() {
               mode: effect.mode,
               excludeIds: effect.excludeIds,
               signal: controller.signal,
+              filters: effect.filters,
+              popularWindow: effect.popularWindow,
+              similarTo: effect.similarTo,
             })
           void promise.then(
             (result) => {
@@ -154,6 +167,9 @@ export function useSauceFeed() {
             n: effect.n,
             excludeIds: effect.excludeIds,
             signal: controller.signal,
+            filters: effect.filters,
+            popularWindow: effect.popularWindow,
+            similarTo: effect.similarTo,
           }).then(
             (result) => {
               if (controllersRef.current.get(effect.cycleId) === controller) {
@@ -191,6 +207,9 @@ export function useSauceFeed() {
             mode: effect.mode,
             excludeIds: effect.excludeIds,
             signal: controller.signal,
+            filters: effect.filters,
+            popularWindow: effect.popularWindow,
+            similarTo: effect.similarTo,
           })
           // The rejection is consumed when the switch lands;
           // swallow it here so an abandoned prefetch never logs
@@ -223,6 +242,9 @@ export function useSauceFeed() {
         case "SAVE_SOURCE_PREF":
           saveSource(effect.source)
           break
+        case "SAVE_FILTERS_PREF":
+          saveFilters(effect.record)
+          break
         case "SCROLL_TO":
         case "TRIM_SCROLL_COMPENSATION":
           layoutQueueRef.current.push(effect)
@@ -238,6 +260,12 @@ export function useSauceFeed() {
     | { kind: "waiting"; seconds: number }
     | { kind: "error"; message: string } {
     if (isAbortError(error)) return { kind: "aborted" }
+    if (error instanceof FeedFiltersUnavailable) {
+      // Explicit narrowed-channel error: its message tells the
+      // user the filters could not be served, never a silent
+      // unfiltered feed.
+      return { kind: "error", message: error.message }
+    }
     if (
       error instanceof ApiError &&
       error.status === 503 &&
@@ -386,6 +414,31 @@ export function useSauceFeed() {
     [dispatch],
   )
   const retry = useCallback(() => dispatch({ type: "RETRY" }), [dispatch])
+  const applyFilters = useCallback(
+    (filters: FeedFilters) => dispatch({ type: "APPLY_FILTERS", filters }),
+    [dispatch],
+  )
+  const clearFilters = useCallback(
+    () =>
+      dispatch({
+        type: "APPLY_FILTERS",
+        filters: defaultFilters(stateRef.current.source),
+      }),
+    [dispatch],
+  )
+  const setPopularWindow = useCallback(
+    (popularWindow: PopularWindow) =>
+      dispatch({ type: "SET_POPULAR_WINDOW", popularWindow }),
+    [dispatch],
+  )
+  const moreLikeThis = useCallback(
+    (id: number) => dispatch({ type: "MORE_LIKE_THIS", id }),
+    [dispatch],
+  )
+  const clearSimilar = useCallback(
+    () => dispatch({ type: "CLEAR_SIMILAR" }),
+    [dispatch],
+  )
 
   return {
     items: state.items,
@@ -401,6 +454,15 @@ export function useSauceFeed() {
     switchMode,
     prefetchMode,
     cancelModePrefetch,
+    filters: state.filtersBySource[state.source].filters,
+    popularWindow: state.filtersBySource[state.source].popularWindow,
+    similarTo: state.similarTo,
+    applyFilters,
+    clearFilters,
+    setPopularWindow,
+    moreLikeThis,
+    clearSimilar,
+    exhaustedWithFilters: feedExhaustedWithFilters(state),
     error: feedError(state),
     loadingMore: feedLoadingMore(state),
     waitSeconds: feedWaitSeconds(state),

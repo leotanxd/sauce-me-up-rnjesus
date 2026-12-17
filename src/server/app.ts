@@ -189,6 +189,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       cacheTtlSeconds: settings.hanimeCacheTtlSeconds,
       recentMax: settings.recentMax,
       enabled: settings.hanimeEnabled,
+      feedQualityEnabled: settings.feedQualityEnabled,
       upstream502Text: settings.upstream502Text,
       metrics,
       logger,
@@ -282,27 +283,35 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
             }
             return;
           case "next": {
-            const { mode, source } = parseNextQuery(url.searchParams);
+            const { mode, source, window } = parseNextQuery(
+              url.searchParams,
+              { feedQualityEnabled: settings.feedQualityEnabled },
+            );
             sendJson(
               req,
               res,
               200,
               source === "hanime"
-                ? await hanimePicker.nextSingle(mode)
-                : await picker.nextSingle(mode),
+                ? await hanimePicker.nextSingle(mode, window)
+                : await picker.nextSingle(mode, window),
             );
             return;
           }
           case "batch": {
-            const { n, mode, source } = parseBatchQuery(url.searchParams);
-            sendJson(
-              req,
-              res,
-              200,
-              source === "hanime"
-                ? await hanimePicker.batch(n, mode)
-                : await picker.batch(n, mode),
+            const { n, mode, source, window } = parseBatchQuery(
+              url.searchParams,
+              { feedQualityEnabled: settings.feedQualityEnabled },
             );
+            const batch =
+              source === "hanime"
+                ? await hanimePicker.batch(n, mode, { window })
+                : await picker.batch(n, mode, { window });
+            // Internal exhausted flag never leaks into the legacy
+            // BatchOut shape.
+            sendJson(req, res, 200, {
+              items: batch.items,
+              errors: batch.errors,
+            });
             return;
           }
           case "feed-create": {

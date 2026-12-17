@@ -3,9 +3,11 @@
  * between the check and the reservation. */
 
 import type {
+  FeedFilters,
   FeedItem,
   FeedMode,
   FeedSource,
+  PopularWindow,
 } from "../shared/api-types.js";
 import type { GalleryDetail } from "./upstream/models.js";
 
@@ -16,6 +18,10 @@ export class RecentServedStore {
   readonly #maxlen: number;
   #ids: number[] = [];
   #set = new Set<number>();
+  /** Parallel bounded title-dedupe key window (feed quality),
+   * same cap as IDs. Null keys are never stored. */
+  #keys: string[] = [];
+  #keySet = new Set<string>();
 
   constructor(maxlen = 300) {
     this.#maxlen = maxlen;
@@ -50,6 +56,55 @@ export class RecentServedStore {
 
   get size(): number {
     return this.#set.size;
+  }
+
+  hasKey(key: string | null): boolean {
+    return key !== null && this.#keySet.has(key);
+  }
+
+  /** Atomic check-and-reserve for a title key. Null (untitled /
+   * generic short title) always succeeds and stores nothing. */
+  tryReserveKey(key: string | null): boolean {
+    if (key === null) return true;
+    if (this.#keySet.has(key)) return false;
+    this.rememberKey(key);
+    return true;
+  }
+
+  rememberKey(key: string | null): void {
+    if (key === null || this.#keySet.has(key)) return;
+    if (this.#keys.length >= this.#maxlen) {
+      const oldest = this.#keys.shift();
+      if (oldest !== undefined) this.#keySet.delete(oldest);
+    }
+    this.#keys.push(key);
+    this.#keySet.add(key);
+  }
+
+  forgetKey(key: string | null): void {
+    if (key === null) return;
+    this.#keySet.delete(key);
+    const index = this.#keys.indexOf(key);
+    if (index >= 0) this.#keys.splice(index, 1);
+  }
+
+  /** Atomic ID + title-key reserve: both or neither, so a
+   * rejected duplicate never burns its ID (or vice versa). */
+  tryReserveWithKey(galleryId: number, key: string | null): boolean {
+    if (this.#set.has(galleryId)) return false;
+    if (key !== null && this.#keySet.has(key)) return false;
+    this.remember(galleryId);
+    this.rememberKey(key);
+    return true;
+  }
+
+  forgetWithKey(galleryId: number, key: string | null): void {
+    this.forget(galleryId);
+    this.forgetKey(key);
+  }
+
+  get keySize(): number {
+    return this.#keySet.size;
   }
 }
 
@@ -121,10 +176,31 @@ export interface FeedRefillError {
   at: number; // monotonic seconds
 }
 
+export interface SimilarPlanBatch {
+  items: FeedItem[];
+  errors: number;
+  /** True when the plan's universe (tiers / ranked list) is drained. */
+  exhausted?: boolean;
+}
+
+/** Per-session more-like-this candidate plan (tier state for
+ * nhentai, ranked-list cursor for hanime). */
+export interface SimilarPlan {
+  nextBatch(n: number): Promise<SimilarPlanBatch>;
+}
+
 export interface FeedSession {
   idHash: string;
   source: FeedSource;
   mode: FeedMode;
+  /** Feed quality channel identity (absent = legacy channel). */
+  popularWindow?: PopularWindow;
+  filters?: FeedFilters;
+  similarTo?: { id: number };
+  similarPlan?: SimilarPlan | null;
+  /** Finite candidate universe (filtered pool / similar plan):
+   * exhaustion comes from the source, not zero-new chunks. */
+  finiteSource?: boolean;
   createdAt: number;
   lastAccessAt: number;
   expiresAt: number; // sliding idle deadline
@@ -133,6 +209,7 @@ export interface FeedSession {
   queue: QueuedFeedCard[]; // ready window, ascending seq
   delivered: QueuedFeedCard[]; // ring for idempotent re-read
   seen: Set<number>; // every ID ever enqueued (+ excludeIds seed)
+  seenKeys: Set<string>; // title dedupe keys ever enqueued (+ seed key)
   refill: Promise<void> | null; // single-flight background refill
   refillError: FeedRefillError | null;
   exhausted: boolean;

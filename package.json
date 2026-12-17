@@ -34,7 +34,7 @@
     "scripts": {
         "bench": "node --experimental-strip-types scripts/bench.ts",
         "build": "npm run build:client && npm run build:server",
-        "build:client": "vite build && node --experimental-strip-types scripts/precompress.ts",
+        "build:client": "vite build && node --experimental-strip-types scripts/precompress.ts && node --experimental-strip-types scripts/build-sw.ts",
         "build:server": "node --experimental-strip-types scripts/build-server.ts",
         "cli": "node dist/cli.mjs",
         "dev": "node --experimental-strip-types scripts/dev.ts",
@@ -48,7 +48,8 @@
         "test:server": "vitest run --project server",
         "typecheck": "tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p tsconfig.server.json",
         "test:e2e:dev": "npm run build && playwright test -c playwright.dev.config.ts",
-        "bench:extended": "node --experimental-strip-types scripts/bench-extended.ts"
+        "bench:extended": "node --experimental-strip-types scripts/bench-extended.ts",
+        "perf:budget": "node --experimental-strip-types scripts/perf-budget.ts"
     },
     "type": "module",
     "version": "0.1.0"

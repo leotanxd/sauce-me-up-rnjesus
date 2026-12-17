@@ -305,7 +305,7 @@ describe("SauceCard dim mode", () => {
     // The column container itself is never hidden — it holds the
     // Dim exit, and the hidden children keep their layout space
     // (visibility), so Dim does not move when dim toggles.
-    const column = screen.getByRole("button", { name: "Dim: ON" }).parentElement!
+    const column = screen.getByRole("button", { name: "Dim: ON — show UI" }).parentElement!
     expect(column.className).not.toContain("opacity-0")
     expect(column.className).not.toContain("invisible")
     expect(column.className).not.toContain("pointer-events-none")
@@ -335,17 +335,40 @@ describe("SauceCard Dim toggle", () => {
     expect(column.className).toContain("bottom-[max(1rem,env(safe-area-inset-bottom))]")
     expect(column.className).toContain("right-[max(1rem,env(safe-area-inset-right))]")
 
+    // Icon-over-label word pill, 48px min, press feedback.
+    expect(dim.textContent).toContain("Dim")
+    expect(dim.className).toContain("flex-col")
+    expect(dim.className).toContain("min-h-12")
+    expect(dim.className).toContain("btn-press")
+    // Source is the 64px primary; arrows are 64px with word labels.
+    const source = screen.getByRole("link", { name: /Source/ })
+    expect(source.className).toContain("min-h-16")
+    expect(source.className).toContain("btn-press")
+    expect(source.textContent).toContain("Source")
+    for (const [name, word] of [["Previous page", "Prev"], ["Next page", "Next"]] as const) {
+      const arrow = screen.getByRole("button", { name })
+      expect(arrow.className).toContain("h-16")
+      expect(arrow.className).toContain("w-16")
+      expect(arrow.className).toContain("btn-press")
+      expect(arrow.textContent).toContain(word)
+    }
+
     fireEvent.click(dim)
     expect(onToggleDim).toHaveBeenCalledTimes(1)
   })
 
-  it("stays visible and clickable at reduced opacity while dimmed — it is the only exit", () => {
+  it("stays discoverable while dimmed — Show UI label, near-full opacity, it is the only exit", () => {
     const onToggleDim = vi.fn()
     renderCard(longTitle, true, onToggleDim)
 
-    const dim = screen.getByRole("button", { name: "Dim: ON" })
+    const dim = screen.getByRole("button", { name: "Dim: ON — show UI" })
     expect(dim.getAttribute("aria-pressed")).toBe("true")
-    expect(dim.className).toContain("opacity-40")
+    // Visible label names the exit action, icon above the word.
+    expect(dim.textContent).toContain("Show UI")
+    expect(dim.className).toContain("btn-press")
+    expect(dim.className).toContain("min-h-12")
+    expect(dim.className).toContain("opacity-90")
+    expect(dim.className).not.toMatch(/(^|\s)opacity-40(\s|$)/)
     expect(dim.className).toContain("hover:opacity-100")
     expect(dim.className).toContain("focus-visible:opacity-100")
     // Never the chrome hide set.

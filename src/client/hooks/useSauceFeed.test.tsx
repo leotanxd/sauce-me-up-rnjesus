@@ -19,8 +19,17 @@ vi.mock("../lib/api", () => {
       this.retryAfterSeconds = retryAfterSeconds
     }
   }
+  class FeedFiltersUnavailable extends Error {
+    constructor() {
+      super(
+        "Filtered feed is unavailable right now. Clear filters or try again.",
+      )
+      this.name = "FeedFiltersUnavailable"
+    }
+  }
   return {
     ApiError,
+    FeedFiltersUnavailable,
     fetchFeedFirst: vi.fn(),
     fetchFeedBatch: vi.fn(),
     fetchSaucePages: vi.fn(),

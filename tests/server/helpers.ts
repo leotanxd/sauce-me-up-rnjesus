@@ -27,17 +27,25 @@ export function detail(
   id: number,
   languages: string[] = ["english"],
   pages = 2,
+  typedTags: Array<{ type: string; name: string }> = [],
+  title?: string,
 ): GalleryDetail {
   return GalleryDetail.fromDetail(
     {
-      title: { english: `Detail ${id}`, pretty: `Pretty ${id}` },
+      title: {
+        english: title ?? `Detail ${id}`,
+        pretty: title ?? `Pretty ${id}`,
+      },
       pages: Array.from({ length: pages }, (_unused, index) => ({
         number: index + 1,
         path: `galleries/${9000 + id}/${index + 1}.jpg`,
       })),
       cover: { path: `galleries/${9000 + id}/cover.jpg` },
       thumbnail: { path: `galleries/${9000 + id}/thumb.jpg` },
-      tags: languages.map((name) => ({ type: "language", name })),
+      tags: [
+        ...languages.map((name) => ({ type: "language", name })),
+        ...typedTags,
+      ],
     },
     id,
   );
@@ -45,6 +53,10 @@ export function detail(
 
 export class FakeClient implements UpstreamClient {
   queue: Array<GallerySummary | Error> = [];
+  /** Per-query candidate queues for filtered/similarity draws. */
+  queryQueues = new Map<string, Array<GallerySummary | Error>>();
+  queryCalls: string[] = [];
+  windows: Array<string | undefined> = [];
   details = new Map<number, GalleryDetail | Error>();
   modes: string[] = [];
   lastSuccess: number | null = null;
@@ -54,9 +66,27 @@ export class FakeClient implements UpstreamClient {
   async getRandomEnglishGallery(
     _deadline?: number | null,
     mode: "random" | "popular" = "random",
+    window?: "today" | "week" | "month" | "all",
   ): Promise<GallerySummary> {
     this.modes.push(mode);
+    this.windows.push(window);
     const next = this.queue.shift();
+    if (!next) throw new Error("empty fake queue");
+    if (next instanceof Error) throw next;
+    return next;
+  }
+
+  async getGalleryForQuery(
+    query: string,
+    _deadline?: number | null,
+    mode: "random" | "popular" = "random",
+    window?: "today" | "week" | "month" | "all",
+  ): Promise<GallerySummary> {
+    this.modes.push(mode);
+    this.windows.push(window);
+    this.queryCalls.push(query);
+    const queue = this.queryQueues.get(query) ?? this.queue;
+    const next = queue.shift();
     if (!next) throw new Error("empty fake queue");
     if (next instanceof Error) throw next;
     return next;

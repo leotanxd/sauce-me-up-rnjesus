@@ -5,6 +5,44 @@ export type FeedMode = "random" | "popular";
 /** Feed sources selectable in the top-left switcher. */
 export type FeedSource = "nhentai" | "hanime";
 
+/** Popular chart window (feed quality). Only meaningful with
+ * mode:"popular" on nhentai; "week" is the legacy default and is
+ * omitted on the wire by the client. Hanime accepts only "all". */
+export type PopularWindow = "today" | "week" | "month" | "all";
+
+/** Feed filters (feed quality). All fields optional; the server
+ * canonicalizes (trim/lowercase/dedupe/sort tags) and echoes the
+ * canonical form back as `appliedFilters`. Applicability:
+ * language/minPages/maxPages/artist/group/parody/character are
+ * nhentai-only (422 for hanime); brand is hanime-only (422 for
+ * nhentai); include/exclude tags apply to both. Language defaults
+ * to "english" (allowlist english/japanese/chinese/korean). */
+export interface FeedFilters {
+  includeTags?: string[];
+  excludeTags?: string[];
+  language?: string;
+  minPages?: number;
+  maxPages?: number;
+  brand?: string;
+  artist?: string;
+  group?: string;
+  parody?: string;
+  character?: string;
+}
+
+/** POST /api/feed body. popularWindow only with mode:"popular"
+ * (422 with "random"); similarTo seeds a more-like-this channel
+ * (mode is forced to "random" server-side, filters may overlay). */
+export interface FeedCreateRequest {
+  source: FeedSource;
+  mode: FeedMode;
+  n: number;
+  excludeIds: number[];
+  popularWindow?: PopularWindow;
+  filters?: FeedFilters;
+  similarTo?: { id: number };
+}
+
 export interface Sauce {
   id: number;
   title: string;
@@ -75,6 +113,12 @@ export interface FeedCreateOut {
   nextCursor: number;
   state: FeedState;
   expiresInSeconds: number;
+  /** Echoed only when the request carried them (legacy creates
+   * stay byte-identical): the popular window in effect, the
+   * canonical filters actually applied, the similarity seed. */
+  popularWindow?: PopularWindow;
+  appliedFilters?: FeedFilters;
+  similarTo?: { id: number };
 }
 
 export interface FeedPageOut {

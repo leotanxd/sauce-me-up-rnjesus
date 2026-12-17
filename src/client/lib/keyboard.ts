@@ -8,6 +8,16 @@
  * sitting on it must not engage the guard.
  */
 export function shouldIgnoreArrowKeys(e: KeyboardEvent): boolean {
+  return shouldIgnoreFeedShortcuts(e)
+}
+
+/**
+ * The same guard for the single-letter feed shortcuts (F opens
+ * filters, M is more-like-this): typing "f" into a filter field,
+ * or pressing it with a modifier, or while a button has focus,
+ * must never trigger them. The tap layer stays exempt, as above.
+ */
+export function shouldIgnoreFeedShortcuts(e: KeyboardEvent): boolean {
   if (e.metaKey || e.ctrlKey || e.altKey) return true
   const t = e.target
   if (!(t instanceof Element)) return false

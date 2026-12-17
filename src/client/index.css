@@ -115,6 +115,33 @@ body {
    any scroll/snap geometry. */
 .ui-zoom { zoom: var(--ui-zoom, 1); }
 
+/* Button redesign tokens: 48px thumb minimum for every control,
+   64px primary slot (Watch / Source / page arrows — and the
+   reserved Like slot, which will reuse --action-primary when the
+   like feature lands; no like UI exists yet). Mirrored as
+   ACTION_MIN / ACTION_PRIMARY utilities in ui/PillButton.tsx. */
+:root {
+  --action-min: 3rem;
+  --action-primary: 4rem;
+}
+
+/* Press feedback, shared by PillButton, the Watch/Source links,
+   ModeToggle segments and SourceSwitcher: a quick scale-down
+   while pressed. This rule owns the transition for those elements
+   (transform + the colour/opacity changes their hover, active and
+   dim states animate), so call sites must not add a competing
+   Tailwind transition utility. Disabled controls never scale.
+   The reduced-motion block below removes the scale entirely. */
+.btn-press {
+  transition:
+    transform 120ms ease-out,
+    background-color 150ms ease,
+    border-color 150ms ease,
+    opacity 200ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.btn-press:active:not(:disabled) { transform: scale(0.94); }
+
 /* Mode-switch entrance: the incoming feed (or switch-loading
    screen) fades/rises in instead of hard-cutting. The outgoing
    fade is a SauceFeed-side transition on the same <main>; this
@@ -134,6 +161,9 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* No press scale under reduced motion (the haptic tick in
+     PillButton checks the same preference). */
+  .btn-press:active:not(:disabled) { transform: none; }
   .sauce-img { transition: none; }
   .page-anim-next, .page-anim-prev { animation: none; }
   .feed-swap-in { animation: none; }

@@ -3,6 +3,7 @@
 import type { DurationSummary, MetricsOut } from "../shared/api-types.js";
 import { monotonicSeconds, type Clock } from "./stores.js";
 import { TRANSIENT_KINDS, type TransientKind } from "./upstream/errors.js";
+import { cdnHostMetrics } from "./upstream/cdn.js";
 
 export const ENDPOINT_CLASSES = ["search", "detail", "cdn", "other"] as const;
 export const STATUS_CLASSES = ["2xx", "3xx", "4xx", "5xx", "network_error"] as const;
@@ -74,6 +75,10 @@ function initialCounters(): Record<string, number> {
     counters[`pool.refills.${mode}`] = 0;
     counters[`pool.background_refills.${mode}`] = 0;
   }
+  for (const window of ["today", "month", "all"] as const) {
+    counters[`pool.refills.popular.${window}`] = 0;
+    counters[`pool.background_refills.popular.${window}`] = 0;
+  }
   counters["picks.served"] = 0;
   counters["picks.rerolled"] = 0;
   counters["picks.fallback"] = 0;
@@ -91,6 +96,12 @@ function initialCounters(): Record<string, number> {
     counters[`catalogue.sampler_calls.${mode}`] = 0;
     counters[`catalogue.served.${mode}`] = 0;
     counters[`catalogue.fallback.${mode}`] = 0;
+  }
+  for (const window of ["today", "month", "all"] as const) {
+    counters[`catalogue.size.popular.${window}`] = 0;
+    counters[`catalogue.sampler_calls.popular.${window}`] = 0;
+    counters[`catalogue.served.popular.${window}`] = 0;
+    counters[`catalogue.fallback.popular.${window}`] = 0;
   }
   counters["catalogue.evicted_not_found"] = 0;
   counters["catalogue.empty_pages"] = 0;
@@ -244,9 +255,16 @@ export class Metrics {
   }
 
   snapshot(): MetricsOut {
+    const counters = { ...this.#counters };
+    for (const host of cdnHostMetrics()) {
+      counters[`cdn.host.${host.hostIndex}.samples`] = host.samples;
+      counters[`cdn.host.${host.hostIndex}.ewmaLatencyMs`] =
+        host.ewmaLatencyMs;
+      counters[`cdn.host.${host.hostIndex}.errorRate`] = host.errorRate;
+    }
     return {
       uptimeSeconds: round(this.#clock() - this.#startedAt, 3),
-      counters: { ...this.#counters },
+      counters,
       batchDurationSeconds: durationSnapshot(this.#batchDuration),
       pickDurationSeconds: durationSnapshot(this.#pickDuration),
     };

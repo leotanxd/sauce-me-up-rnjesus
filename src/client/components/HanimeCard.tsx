@@ -1,6 +1,12 @@
 import { memo, useEffect, useRef, useState } from "react"
 import type { HanimeItem } from "../../shared/api-types"
-import PillButton, { PILL_BASE, PILL_LG } from "./ui/PillButton"
+import PillButton, {
+  ACTION_PRIMARY,
+  ACTION_STACK,
+  PILL_BASE,
+  PILL_LG,
+  onPressHaptic,
+} from "./ui/PillButton"
 import { waitForImage } from "../lib/waitForImage"
 
 type Props = {
@@ -9,6 +15,8 @@ type Props = {
   onToggleBlur: () => void
   dimmed: boolean
   onToggleDim: () => void
+  /** More-like-this: seed a similarity feed from this card. */
+  onMoreLikeThis?: (id: number) => void
   current?: boolean
   priority?: "high" | "low"
   nearActive?: boolean
@@ -31,6 +39,7 @@ function HanimeCard({
   onToggleBlur,
   dimmed,
   onToggleDim,
+  onMoreLikeThis,
   current = true,
   priority,
   nearActive = false,
@@ -186,7 +195,7 @@ function HanimeCard({
               aria-expanded={true}
               aria-label="Collapse title"
               onClick={() => setTitleExpanded(false)}
-              className="block w-full max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full min-h-12 max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               <span className="text-base font-medium leading-snug break-words">
                 {item.title}
@@ -209,7 +218,7 @@ function HanimeCard({
               type="button"
               aria-expanded={false}
               onClick={() => setTitleExpanded(true)}
-              className="block w-full rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full min-h-12 rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               {condensedTitle}
             </button>
@@ -223,34 +232,66 @@ function HanimeCard({
           </p>
         </div>
 
+        {onMoreLikeThis ? (
+          <div className={chromeClass}>
+            <PillButton
+              onClick={() => onMoreLikeThis(item.id)}
+              aria-label={`More like this #${item.id}`}
+              className={`backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 font-medium transition-colors duration-150`}
+            >
+              <span aria-hidden="true">✦</span>
+              <span className="[@media(max-height:500px)]:hidden"> More like this</span>
+            </PillButton>
+          </div>
+        ) : null}
+
+        {/* Dim toggle — never chrome-hidden (only dim exit);
+            while dimmed it stays discoverable: near-full opacity,
+            ember aria-pressed tint, label flips to "Show UI".
+            Same treatment as SauceCard. */}
         <PillButton
           onClick={onToggleDim}
           aria-pressed={dimmed}
-          className={`backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 transition-[opacity,background-color,border-color] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
-            dimmed ? "opacity-40 hover:opacity-100 focus-visible:opacity-100" : ""
+          aria-label={dimmed ? "Dim: ON — show UI" : "Dim: OFF"}
+          className={`backdrop-blur ${ACTION_STACK} px-5 py-2 font-medium ${
+            dimmed
+              ? "bg-black/60 opacity-90 hover:opacity-100 focus-visible:opacity-100"
+              : ""
           }`}
         >
-          {dimmed ? "Dim: ON" : "Dim: OFF"}
+          <span aria-hidden="true" className="text-xl">
+            {dimmed ? "☀︎" : "◐"}
+          </span>
+          <span className="text-xs">{dimmed ? "Show UI" : "Dim"}</span>
         </PillButton>
 
         <div
           className={`flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-2 ${chromeClass}`}
         >
+          {/* Watch is the 64px primary; Source the 48px-min
+              secondary. Icon-over-label word pills, lower-right
+              thumb zone (top bar stays source/mode/filters). */}
           <a
             href={item.url}
             target="_blank"
             rel="noreferrer"
-            className={`${PILL_BASE} backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 font-medium transition-colors duration-150`}
+            aria-label="Watch on hanime.tv (opens in new tab)"
+            onPointerDown={onPressHaptic}
+            className={`${PILL_BASE} backdrop-blur ${ACTION_PRIMARY} ${ACTION_STACK} px-6 py-2 font-medium`}
           >
-            ▶ Watch
+            <span aria-hidden="true" className="text-xl">▶︎</span>
+            <span className="text-xs">Watch</span>
           </a>
           <a
             href={item.url}
             target="_blank"
             rel="noreferrer"
-            className={`${PILL_BASE} backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 font-medium transition-colors duration-150`}
+            aria-label="Source (opens in new tab)"
+            onPointerDown={onPressHaptic}
+            className={`${PILL_BASE} backdrop-blur ${ACTION_STACK} px-5 py-2 font-medium`}
           >
-            ↗ Source
+            <span aria-hidden="true" className="text-xl">↗︎</span>
+            <span className="text-xs">Source</span>
           </a>
         </div>
       </div>
