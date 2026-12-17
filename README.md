@@ -1,7 +1,9 @@
 # Sauce Me Up, RNJesus
 
 A TikTok-style vertical feed of random English-language sauces — or
-the currently popular ones, if you'd rather. Every visit serves up
+the currently popular ones, if you'd rather. Two sources:
+**nhentai** galleries and **hanime** videos, switchable from the
+top-left pill. Every visit serves up
 different galleries, one full-screen card at a time — no account, no
 setup, no tracking, and leaves no individual page traces on your browser history, so just scroll.
 
@@ -20,15 +22,25 @@ it's working.)
 
 ## Features
 
-- **Random | Popular modes** — draw from the whole catalogue, or from
-  what's popular this week.
+- **Random | Popular modes** — draw from the whole catalogue, or
+  from what's popular today, this week, this month, or all time.
+- **Two sources** — nhentai galleries (paged in-card) and hanime
+  videos (catalogue feed; the ↗ Source button opens hanime.tv).
+  Each source keeps its own feed, mode, and likes.
+- **Filters** — include/exclude tags, language, page count (and
+  artist/group/parody/character on nhentai; brand/tags on hanime),
+  applied as a fresh feed from the filters panel.
+- **Heart likes** — tap the heart to like a sauce; likes persist
+  in your browser per source.
+- **Service worker** — the app shell and seen card images are
+  cached, so repeat visits open fast and survive network drops.
 - **No repeats** — the last 1000 sauces served are remembered
   server-side, and your browser remembers the last 500 per mode
   across visits, so scrolling never loops back on itself — not
   even after a refresh.
-- **One sauce ahead, always** — the next sauce is prefetched while you read
-  the current one, so there's always another card — no waiting, no top-up
-  pauses.
+- **Deep prefetch buffer** — several sauces ahead are prefetched
+  (more when you scroll fast), so there's always another card —
+  no waiting, no top-up pauses.
 - **Blur on by default** — every image starts blurred; tap the image
   to show it.
 - **Image-only zoom** — pinch, double-tap, `Ctrl`+scroll or the
@@ -41,15 +53,15 @@ it's working.)
 - **Page X of Y, always shown** — every card displays its page
   indicator in the right-side column, from the moment it loads.
 - **Condensed titles** — long titles shrink to a few words at any
-  screen size; tap to expand the full title in a narrow panel, tap
-  again to collapse.
+  screen size; tap to expand the box upward at the same width
+  with the full title, tap again to collapse.
 - **Dim mode** — one toggle hides the right-side column and every
   other button and caption, leaving just the image (and the Dim
   toggle itself, so you can get back).
-- **Thumb-sized controls** — the feed's main buttons (paging ‹ ›,
-  ↗ Source, Random | Popular, Dim, and Retry) are at
-  least 48px in both dimensions, sized for thumbs on mobile and
-  easy clicking on desktop.
+- **Uniform icon controls** — every button is the same size,
+  scaling with the screen (44–64px), sized for thumbs on mobile
+  and easy clicking on desktop. Only the category switches
+  (nhentai/hanime, Random | Popular) carry words.
 - **Feed windowing** — only the cards near the one you're viewing
   are mounted, so long sessions stay light and smooth.
 - A loading animation while the next sauce loads.
@@ -71,7 +83,10 @@ it's working.)
 | `Ctrl`+`Shift`+`0` | Reset the UI zoom |
 | **Dim: ON/OFF** toggle (right side) | Hide / show all buttons and text |
 | Tap the title | Expand a condensed title; tap again to collapse |
-| **↗ Source** button | Open the gallery at the source site |
+| **↗ Source** button | Open the gallery/video at the source site |
+| Heart button | Like / unlike the current sauce |
+| Source pill (top-left) | Switch between nhentai and hanime |
+| Filters button (top-right) | Open the filters panel |
 
 Things to know:
 
@@ -87,10 +102,9 @@ Things to know:
 - While sauces are generating (first load, or when you reach the
   end of the feed), a waiting animation plays in the center of the
   page.
-- Nothing persists across reloads — blur and dim reset, and
-  refreshing starts a fresh feed with different sauces. The one
-  exception is the UI zoom level (`Ctrl`+`Shift`+scroll), which is
-  remembered between visits.
+- Blur and dim reset on reload and refreshing starts a fresh
+  feed. Remembered between visits: UI zoom level, chosen source,
+  filters, seen sauces, and heart likes.
 
 ## Architecture
 
@@ -125,11 +139,9 @@ Project layout:
 
 ```
 src/client/   React feed UI
-src/server/   Node/TypeScript API + upstream client + CLI
+src/server/   Node/TypeScript API + upstream clients + CLI
 src/shared/   Shared API contracts
-tests/        Server/shared Vitest suites and fixtures
-e2e/          Playwright suite + TypeScript stub upstream
-docs/         Deployment walkthrough (DEPLOY.md)
+config/       TypeScript/Vite/Vitest/Playwright/ESLint configuration
 Dockerfile    Single-service Node image
 ```
 
@@ -139,23 +151,18 @@ Prerequisite: Node 24.
 
 ```bash
 npm ci
-npm run dev          # TypeScript API on :8000 + Vite UI on :5173
 npm run build        # dist/client + dist/server.mjs + dist/cli.mjs
 npm start            # built server (honours $PORT / $HOST)
 npm run cli          # command-line front end (after build)
-```
-
-## Tests & CI
-
-```bash
-npm test             # client + server/shared Vitest
 npm run typecheck    # client + server TypeScript, no emit
-npm run lint         # eslint (flat config)
-npm run build        # production client + server bundles
-npm run e2e          # Playwright against the TypeScript stub
 ```
 
-CI runs the TypeScript gates and Playwright E2E on Node 24.
+## Branches
+
+`main` is runtime-only: no tests, CI, or dev tooling. Development
+and the full test suite live on the `testing` branch, deployed at
+https://sauce-me-up-testing.onrender.com — changes land there
+first and are promoted to `main`/live only after review.
 
 ## Deployment
 
@@ -163,8 +170,7 @@ One Docker image: a multi-stage Node 24 build compiles the client and
 server, then runs `node dist/server.mjs` as a non-root user, honouring
 `$PORT`, with a Node healthcheck against `/api/health`. It deploys to
 Render's free plan. The no-repeat memory and caches live per-process,
-so the service runs a single instance. See
-[docs/DEPLOY.md](docs/DEPLOY.md).
+so the service runs a single instance. 
 
 ## Credits
 
