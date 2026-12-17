@@ -40,21 +40,24 @@ function showUpdateToast(onRefresh: () => void): void {
   label.textContent = "Update available"
   const refresh = document.createElement("button")
   refresh.type = "button"
-  refresh.textContent = "Refresh"
+  refresh.textContent = "↻"
+  refresh.setAttribute("aria-label", "Refresh")
+  refresh.title = "Refresh"
   refresh.style.cssText =
     "background:#ff5a26;color:#fff;border:0;border-radius:999px;" +
-    "padding:6px 14px;font:inherit;font-weight:600;cursor:pointer"
+    "width:var(--btn-size);height:var(--btn-size);font:inherit;font-size:calc(var(--btn-size)*0.44);font-weight:600;cursor:pointer"
   refresh.addEventListener("click", () => {
     toast.remove()
     onRefresh()
   })
   const dismiss = document.createElement("button")
   dismiss.type = "button"
-  dismiss.textContent = "Later"
+  dismiss.textContent = "×"
+  dismiss.title = "Later"
   dismiss.setAttribute("aria-label", "Dismiss update notice")
   dismiss.style.cssText =
-    "background:transparent;color:inherit;border:0;padding:6px 4px;" +
-    "font:inherit;cursor:pointer;opacity:0.75"
+    "background:transparent;color:inherit;border:0;width:var(--btn-size);height:var(--btn-size);" +
+    "font:inherit;font-size:calc(var(--btn-size)*0.44);cursor:pointer;opacity:0.75"
   dismiss.addEventListener("click", () => toast.remove())
   toast.append(label, refresh, dismiss)
   document.body.append(toast)

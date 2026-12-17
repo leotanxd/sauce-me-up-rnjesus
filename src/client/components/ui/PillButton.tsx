@@ -11,8 +11,12 @@ import type {
  * reserved design token/slot it will occupy in the lower-right
  * thumb-zone rail when it lands, so it drops in at the same size
  * as Watch/Source instead of inventing a new one. */
-export const ACTION_MIN = "min-h-12 min-w-12"
-export const ACTION_PRIMARY = "min-h-16 min-w-16"
+export const ACTION_MIN = "btn-uniform"
+export const ACTION_PRIMARY = "btn-uniform"
+export const BTN_UNIFORM = "btn-uniform"
+export const BTN_HEIGHT = "btn-uniform-height"
+export const BTN_WORD = "btn-word"
+export const BTN_GLYPH = "btn-glyph"
 
 /** Press feedback: scale-down on :active (see .btn-press in
  * index.css, which also owns the transition and the
@@ -71,13 +75,12 @@ const PILL_ACCENT =
  * size-free beyond the minimum — call sites compose this plus
  * their own extras (backdrop-blur, font-medium, positioning), or
  * ACTION_PRIMARY for the 64px primary slot. */
-export const PILL_LG = "px-6 py-4 text-base"
+export const PILL_LG = "btn-uniform"
 
 /** Icon-over-label action layout (Watch / Source / Dim / arrows):
  * the glyph sits above its word so the rail reads at a glance in
  * the thumb zone without relying on icon-only recognition. */
-export const ACTION_STACK =
-  "flex flex-col items-center justify-center gap-0.5 leading-none"
+export const ACTION_STACK = "btn-uniform"
 
 type Props = ButtonHTMLAttributes<HTMLButtonElement> & {
   children: ReactNode

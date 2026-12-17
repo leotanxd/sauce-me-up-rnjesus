@@ -58,7 +58,7 @@ export default function SourceSwitcher({ source, onSwitch }: Props) {
         aria-label={`Source: ${current.label}. Switch source`}
         onClick={() => setOpen((value) => !value)}
         onPointerDown={onPressHaptic}
-        className={`${PILL_BASE} backdrop-blur flex min-h-12 items-center gap-1 max-[479px]:gap-0.5 px-4 py-3 max-[479px]:px-2 max-[479px]:text-[13px] text-base font-medium sm:px-5 sm:py-4`}
+        className={`${PILL_BASE} btn-word backdrop-blur gap-1 max-[479px]:gap-0.5 max-[479px]:px-2 max-[479px]:text-[13px] text-base font-medium`}
       >
         {current.label}
         <span aria-hidden="true" className="text-sm">
@@ -83,7 +83,7 @@ export default function SourceSwitcher({ source, onSwitch }: Props) {
               aria-checked={entry.id === source}
               onClick={() => select(entry.id)}
               onPointerDown={onPressHaptic}
-              className={`${PRESS} flex min-h-12 w-full items-center justify-between gap-3 rounded-xl px-3 py-3 text-left hover:bg-white/10 ${entry.id === source ? "bg-ember/15" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember`}
+              className={`${PRESS} btn-uniform-height flex w-full items-center justify-between gap-3 rounded-xl px-3 text-left hover:bg-white/10 ${entry.id === source ? "bg-ember/15" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember`}
             >
               <span>
                 <span className="block text-base font-medium text-white">

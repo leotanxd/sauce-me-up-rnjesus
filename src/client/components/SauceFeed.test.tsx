@@ -413,7 +413,7 @@ describe("SauceFeed UI zoom inventory", () => {
     expect(column?.contains(dimOffButtons()[0])).toBe(true)
     const source = column?.querySelector("a")
     expect(source?.getAttribute("href")).toBe("https://nhentai.net/g/1/")
-    expect(source?.textContent).toContain("Source")
+    expect(source?.textContent).not.toContain("Source")
     expect(column?.querySelector('button[aria-label="Previous page"]')).not.toBeNull()
     // The page line fills in once the active card's page list
     // lands (fetched after a ~700 ms dwell).

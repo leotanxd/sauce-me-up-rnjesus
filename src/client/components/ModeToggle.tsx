@@ -23,7 +23,7 @@ export default function ModeToggle({ popular, onSwitch, similarActive = false }:
   const randomSelected = !popular && !similarActive
   const popularSelected = popular && !similarActive
   // Compact under 480px so source | mode | filters fit 320px.
-  const size = "min-h-12 px-4 py-3 max-[479px]:px-2 max-[479px]:text-[13px] sm:px-7 sm:py-4 text-base font-medium"
+  const size = "h-[calc(var(--btn-size)-2px)] px-4 max-[479px]:px-2 max-[479px]:text-[13px] sm:px-7 text-base font-medium"
   return (
     <div
       className="ui-zoom fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-30 flex rounded-full bg-white/10 backdrop-blur border border-white/20 overflow-hidden"

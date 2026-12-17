@@ -137,8 +137,10 @@ describe("SauceCard right column", () => {
           Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy()
     }
-    // Dim sits directly between the title/# block and the rail.
-    expect(dim.previousElementSibling).toBe(number.parentElement)
+    // Heart sits between title/# block and Dim; Dim above rail.
+    const heart = screen.getByRole("button", { name: "Like #7" })
+    expect(dim.previousElementSibling).toBe(heart.parentElement)
+    expect(heart.parentElement!.previousElementSibling).toBe(number.parentElement)
     expect(dim.nextElementSibling).toBe(source.parentElement)
     // The rail no longer floats at its old offsets.
     expect(source.parentElement!.className).not.toContain("bottom-32")
@@ -180,7 +182,7 @@ describe("SauceCard right column", () => {
     // (Scoped to the block: the sr-only live region carries the
     // same "Page 1 of 12" string.)
     const dim = screen.getByRole("button", { name: "Dim: OFF" })
-    const block = dim.previousElementSibling!
+    const block = dim.previousElementSibling!.previousElementSibling!
     expect(block).toBe(screen.getByText("#7").parentElement)
     const pageLine = block.lastElementChild!
     expect(pageLine.textContent).toBe("Page 1 of 12")
@@ -335,38 +337,33 @@ describe("SauceCard Dim toggle", () => {
     expect(column.className).toContain("bottom-[max(1rem,env(safe-area-inset-bottom))]")
     expect(column.className).toContain("right-[max(1rem,env(safe-area-inset-right))]")
 
-    // Icon-over-label word pill, 48px min, press feedback.
-    expect(dim.textContent).toContain("Dim")
-    expect(dim.className).toContain("flex-col")
-    expect(dim.className).toContain("min-h-12")
+    // Icon-only, uniform size, press feedback.
+    expect(dim.textContent).not.toContain("Dim")
+    expect(dim.className).toContain("btn-uniform")
     expect(dim.className).toContain("btn-press")
-    // Source is the 64px primary; arrows are 64px with word labels.
     const source = screen.getByRole("link", { name: /Source/ })
-    expect(source.className).toContain("min-h-16")
+    expect(source.className).toContain("btn-uniform")
     expect(source.className).toContain("btn-press")
-    expect(source.textContent).toContain("Source")
-    for (const [name, word] of [["Previous page", "Prev"], ["Next page", "Next"]] as const) {
+    expect(source.textContent).not.toContain("Source")
+    for (const name of ["Previous page", "Next page"] as const) {
       const arrow = screen.getByRole("button", { name })
-      expect(arrow.className).toContain("h-16")
-      expect(arrow.className).toContain("w-16")
+      expect(arrow.className).toContain("btn-uniform")
       expect(arrow.className).toContain("btn-press")
-      expect(arrow.textContent).toContain(word)
     }
 
     fireEvent.click(dim)
     expect(onToggleDim).toHaveBeenCalledTimes(1)
   })
 
-  it("stays discoverable while dimmed — Show UI label, near-full opacity, it is the only exit", () => {
+  it("stays discoverable while dimmed — icon, near-full opacity, it is the only exit", () => {
     const onToggleDim = vi.fn()
     renderCard(longTitle, true, onToggleDim)
 
     const dim = screen.getByRole("button", { name: "Dim: ON — show UI" })
     expect(dim.getAttribute("aria-pressed")).toBe("true")
-    // Visible label names the exit action, icon above the word.
-    expect(dim.textContent).toContain("Show UI")
+    expect(dim.textContent).not.toContain("Show UI")
     expect(dim.className).toContain("btn-press")
-    expect(dim.className).toContain("min-h-12")
+    expect(dim.className).toContain("btn-uniform")
     expect(dim.className).toContain("opacity-90")
     expect(dim.className).not.toMatch(/(^|\s)opacity-40(\s|$)/)
     expect(dim.className).toContain("hover:opacity-100")

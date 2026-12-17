@@ -89,25 +89,22 @@ describe("HanimeCard image variants", () => {
 })
 
 describe("HanimeCard action buttons (thumb-zone rail)", () => {
-  it("Watch is the 64px primary word pill; Source/Dim clear 48px; all press-feedback", () => {
+  it("no Watch button; Source/Dim/heart icon-only, uniform, press-feedback", () => {
     renderCard(true)
-    const watch = screen.getByRole("link", { name: /Watch on hanime\.tv/ })
-    expect(watch.className).toContain("min-h-16")
-    expect(watch.className).toContain("min-w-16")
-    expect(watch.className).toContain("btn-press")
-    expect(watch.className).toContain("flex-col")
-    expect(watch.textContent).toContain("Watch")
+    expect(screen.queryByRole("link", { name: /Watch/ })).toBeNull()
+    const heart = screen.getByRole("button", { name: /Like #31/ })
+    expect(heart.className).toContain("btn-uniform")
     const source = screen.getByRole("link", { name: /Source/ })
-    expect(source.className).toContain("min-h-12")
+    expect(source.className).toContain("btn-uniform")
     expect(source.className).toContain("btn-press")
-    expect(source.textContent).toContain("Source")
+    expect(source.textContent).not.toContain("Source")
     const dim = screen.getByRole("button", { name: "Dim: OFF" })
     expect(dim.getAttribute("aria-pressed")).toBe("false")
-    expect(dim.className).toContain("min-h-12")
-    expect(dim.textContent).toContain("Dim")
+    expect(dim.className).toContain("btn-uniform")
+    expect(dim.textContent).not.toContain("Dim")
   })
 
-  it("dimmed exit is discoverable: Show UI label at near-full opacity", () => {
+  it("dimmed exit is discoverable: icon at near-full opacity", () => {
     const onToggleDim = vi.fn()
     render(
       <HanimeCard
@@ -120,7 +117,7 @@ describe("HanimeCard action buttons (thumb-zone rail)", () => {
     )
     const dim = screen.getByRole("button", { name: "Dim: ON — show UI" })
     expect(dim.getAttribute("aria-pressed")).toBe("true")
-    expect(dim.textContent).toContain("Show UI")
+    expect(dim.textContent).not.toContain("Show UI")
     expect(dim.className).toContain("opacity-90")
     expect(dim.className).not.toMatch(/(^|\s)opacity-40(\s|$)/)
     fireEvent.click(dim)

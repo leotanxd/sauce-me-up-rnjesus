@@ -25,19 +25,18 @@ function stubVibrate() {
 }
 
 describe("PillButton press feedback + sizing", () => {
-  it("carries the btn-press scale class and the 48px minimum", () => {
+  it("carries btn-press and the uniform size", () => {
     render(<PillButton>Dim</PillButton>)
     const btn = screen.getByRole("button", { name: "Dim" })
     expect(btn.className).toContain("btn-press")
-    expect(btn.className).toContain("min-h-12")
-    expect(btn.className).toContain("min-w-12")
+    expect(btn.className).toContain("btn-uniform")
     // Ember focus ring stays on buttons (tap layer has none).
     expect(btn.className).toContain("focus-visible:ring-ember")
   })
 
-  it("tokens: 48px minimum, 64px primary (incl. reserved Like slot)", () => {
-    expect(ACTION_MIN).toBe("min-h-12 min-w-12")
-    expect(ACTION_PRIMARY).toBe("min-h-16 min-w-16")
+  it("tokens: one uniform size for every button", () => {
+    expect(ACTION_MIN).toBe("btn-uniform")
+    expect(ACTION_PRIMARY).toBe(ACTION_MIN)
     expect(PILL_BASE).toContain("btn-press")
   })
 

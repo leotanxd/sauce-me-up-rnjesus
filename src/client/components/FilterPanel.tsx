@@ -44,12 +44,13 @@ export function FiltersPill({
       aria-expanded={expanded}
       aria-label={count > 0 ? `Filters, ${count} active` : "Filters"}
       onClick={onClick}
-      className={`${PILL_BASE} ui-zoom fixed top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] max-[479px]:right-[max(0.5rem,env(safe-area-inset-right))] z-30 flex min-h-12 items-center gap-2 px-4 py-3 max-[479px]:px-3 text-base font-medium backdrop-blur transition-colors duration-150 sm:px-5 sm:py-4`}
+      title="Filters"
+      className={`${PILL_BASE} ui-zoom fixed top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] max-[479px]:right-[max(0.5rem,env(safe-area-inset-right))] z-30 backdrop-blur`}
     >
       <svg
         aria-hidden="true"
         viewBox="0 0 24 24"
-        className="h-5 w-5 shrink-0"
+        className="btn-glyph h-[1em] w-[1em] shrink-0"
         fill="none"
         stroke="currentColor"
         strokeWidth="2"
@@ -58,12 +59,10 @@ export function FiltersPill({
       >
         <path d="M3 5h18l-7 8v5l-4 2v-7L3 5z" />
       </svg>
-      {/* Icon-only under 480px so source | mode | filters fit 320px. */}
-      <span className="hidden min-[480px]:inline">Filters</span>
       {count > 0 ? (
         <span
           aria-hidden="true"
-          className="grid h-5 min-w-5 place-items-center rounded-full bg-ember px-1 text-xs font-bold text-black"
+          className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-ember px-1 text-xs font-bold text-black"
         >
           {count}
         </span>
@@ -130,7 +129,7 @@ function TagChipInput({
                 type="button"
                 aria-label={`Remove ${variant} tag ${tag}`}
                 onClick={() => onRemove(tag)}
-                className="grid h-12 w-12 min-h-12 min-w-12 place-items-center rounded-full text-base leading-none transition-colors duration-150 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+                className="btn-uniform btn-press rounded-full leading-none hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
               >
                 ×
               </button>
@@ -149,7 +148,7 @@ function TagChipInput({
         placeholder={full ? `Up to ${MAX_TAGS_PER_LIST} tags` : "Add a tag, press Enter"}
         autoComplete="off"
         autoCapitalize="none"
-        className="mt-2 min-h-12 w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember disabled:opacity-50"
+        className="mt-2 btn-uniform-height w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember disabled:opacity-50"
       />
     </div>
   )
@@ -177,7 +176,7 @@ function TextField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         autoComplete="off"
-        className="mt-1 min-h-12 w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+        className="mt-1 btn-uniform-height w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
       />
     </div>
   )
@@ -393,7 +392,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
                           className="peer sr-only"
                         />
                         <span
-                          className={`flex min-h-11 items-center rounded-full border px-4 py-2 text-sm font-medium transition-colors duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-ember peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-black ${
+                          className={`btn-uniform-height flex items-center rounded-full border px-4 text-sm font-medium transition-colors duration-150 peer-focus-visible:ring-2 peer-focus-visible:ring-ember peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-black ${
                             checked
                               ? "border-black/20 bg-ember text-black"
                               : "border-white/20 bg-white/10 text-white hover:bg-white/20"
@@ -422,7 +421,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
                           setMinPages(preset.min)
                           setMaxPages(preset.max)
                         }}
-                        className={`min-h-11 rounded-full border px-4 py-2 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
+                        className={`btn-uniform-height rounded-full border px-4 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black ${
                           active
                             ? "border-black/20 bg-ember text-black"
                             : "border-white/20 bg-white/10 text-white hover:bg-white/20"
@@ -447,7 +446,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
                     onChange={(e) => setMinPages(e.target.value)}
                     placeholder="Min"
                     aria-invalid={pageError !== null || undefined}
-                    className="min-h-12 w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+                    className="btn-uniform-height w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
                   />
                   <span aria-hidden="true" className="text-neutral-400">
                     –
@@ -465,7 +464,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
                     onChange={(e) => setMaxPages(e.target.value)}
                     placeholder="Max"
                     aria-invalid={pageError !== null || undefined}
-                    className="min-h-12 w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+                    className="btn-uniform-height w-full rounded-xl border border-white/20 bg-white/5 px-3 py-2 text-base text-white placeholder:text-neutral-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
                   />
                 </div>
                 {pageError ? (
@@ -512,7 +511,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
           <button
             type="button"
             onClick={clearAll}
-            className="min-h-12 rounded-full px-4 py-3 text-base font-medium text-neutral-300 underline underline-offset-4 transition-colors duration-150 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+            className="btn-word btn-press rounded-full text-base font-medium text-neutral-300 underline underline-offset-4 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black"
           >
             Clear all
           </button>
@@ -520,7 +519,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
             accent
             onClick={apply}
             disabled={pageError !== null}
-            className="min-h-12 px-6 py-3 text-base font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+            className="btn-word text-base font-medium disabled:cursor-not-allowed disabled:opacity-50"
           >
             Apply filters
           </PillButton>

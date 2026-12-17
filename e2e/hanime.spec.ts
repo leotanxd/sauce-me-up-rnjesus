@@ -15,7 +15,7 @@ test.afterEach(async ({ request }) => {
   await request.get(`${CONTROL}/__control/fail-hanime/off`);
 });
 
-test("switch source to hanime, scroll catalogue, tap opens hanime.tv", async ({
+test("switch source to hanime, scroll catalogue, source opens hanime.tv", async ({
   page,
   context,
 }) => {
@@ -33,7 +33,8 @@ test("switch source to hanime, scroll catalogue, tap opens hanime.tv", async ({
     card.getByRole("button", { name: "Reveal poster" }),
   ).toBeVisible();
   await expect(card.getByText(/Stub Video \d+/).first()).toBeVisible();
-  await expect(card.getByRole("link", { name: /Watch on hanime\.tv/ })).toHaveAttribute(
+  await expect(card.getByRole("link", { name: /Watch/ })).toHaveCount(0);
+  await expect(card.getByRole("link", { name: /Source/ })).toHaveAttribute(
     "href",
     /^https:\/\/hanime\.tv\/videos\/hentai\/stub-video-\d+$/,
   );
@@ -43,13 +44,23 @@ test("switch source to hanime, scroll catalogue, tap opens hanime.tv", async ({
   await expect(
     currentCard(page).getByRole("button", { name: "Reveal poster" }),
   ).toBeVisible();
-  // Reveal, then tap opens hanime.tv in a new tab.
+  // Tap toggles blur like nhentai (reveal, then re-blur, then
+  // reveal again); Source button opens hanime.tv in a new tab.
   await currentCard(page)
     .getByRole("button", { name: "Reveal poster" })
     .click({ force: true });
+  await expect(
+    currentCard(page).getByRole("button", { name: "Blur poster" }),
+  ).toBeVisible();
+  await currentCard(page)
+    .getByRole("button", { name: "Blur poster" })
+    .click({ force: true });
+  await expect(
+    currentCard(page).getByRole("button", { name: "Reveal poster" }),
+  ).toBeVisible();
   const popupPromise = context.waitForEvent("page");
   await currentCard(page)
-    .getByRole("button", { name: /Watch .* on hanime\.tv/ })
+    .getByRole("link", { name: /Source/ })
     .click({ force: true });
   const popup = await popupPromise;
   expect(popup.url()).toMatch(/^https:\/\/hanime\.tv\/videos\/hentai\//);

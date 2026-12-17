@@ -209,42 +209,22 @@ describe("SauceFeed popular window", () => {
   })
 })
 
-describe("SauceFeed more like this", () => {
-  it("pill seeds similarity, chip exits, mode neither-selected", async () => {
+describe("SauceFeed heart like", () => {
+  it("heart toggles liked, persists locally, no notification", async () => {
+    window.localStorage.clear()
     mockSettledFeed()
     const { container } = render(<SauceFeed />)
-    const pill = await screen.findByRole("button", {
-      name: "More like this #1",
-    })
-    fireEvent.click(pill)
-
-    await waitFor(() =>
-      expect(mockNext).toHaveBeenCalledWith(
-        expect.objectContaining({ similarTo: { id: 1 } }),
-      ),
-    )
-    await screen.findByText("Like #1")
-    expect(region(container)?.textContent).toBe("More like #1")
-    expect(
-      screen.getByRole("button", { name: "Random" }).getAttribute("aria-pressed"),
-    ).toBe("false")
-    expect(
-      screen.getByRole("button", { name: "Popular" }).getAttribute("aria-pressed"),
-    ).toBe("false")
-
-    fireEvent.click(screen.getByRole("button", { name: "Exit more like this" }))
-    await waitFor(() => expect(screen.queryByText("Like #1")).toBeNull())
-    expect(region(container)?.textContent).toBe("Random feed")
-  })
-
-  it("M seeds from the current card; Random exits", async () => {
-    mockSettledFeed()
-    render(<SauceFeed />)
-    await screen.findByRole("button", { name: "More like this #1" })
-    fireEvent.keyDown(document.body, { key: "m" })
-    await screen.findByText("Like #1")
-    fireEvent.click(screen.getByRole("button", { name: "Random" }))
-    await waitFor(() => expect(screen.queryByText("Like #1")).toBeNull())
+    const heart = await screen.findByRole("button", { name: "Like #1" })
+    expect(screen.queryByRole("button", { name: /More like this/ })).toBeNull()
+    fireEvent.click(heart)
+    const unlike = await screen.findByRole("button", { name: "Unlike #1" })
+    expect(unlike.getAttribute("aria-pressed")).toBe("true")
+    expect(unlike.textContent).toContain("♥")
+    expect(JSON.parse(window.localStorage.getItem("sauce-likes-v1") ?? "{}").nhentai).toContain(1)
+    expect(screen.queryByText(/Like #1/)).toBeNull()
+    expect(region(container)?.textContent).not.toContain("Like")
+    fireEvent.click(unlike)
+    await screen.findByRole("button", { name: "Like #1" })
   })
 
   it("dim hides the chrome including Filters, and F stays inert", async () => {

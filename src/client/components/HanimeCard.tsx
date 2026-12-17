@@ -1,10 +1,9 @@
 import { memo, useEffect, useRef, useState } from "react"
 import type { HanimeItem } from "../../shared/api-types"
+import LikeButton from "./ui/LikeButton"
 import PillButton, {
-  ACTION_PRIMARY,
   ACTION_STACK,
   PILL_BASE,
-  PILL_LG,
   onPressHaptic,
 } from "./ui/PillButton"
 import { waitForImage } from "../lib/waitForImage"
@@ -15,8 +14,6 @@ type Props = {
   onToggleBlur: () => void
   dimmed: boolean
   onToggleDim: () => void
-  /** More-like-this: seed a similarity feed from this card. */
-  onMoreLikeThis?: (id: number) => void
   current?: boolean
   priority?: "high" | "low"
   nearActive?: boolean
@@ -31,15 +28,14 @@ function formatViews(views: number | null): string {
 
 /** Hanime catalogue card: same snap geometry and right column as
  * SauceCard, poster art only (catalogue-only source — no in-app
- * playback). Blurred by default; tap reveals, tap again (or Watch)
- * opens the video page on hanime.tv in a new tab. */
+ * playback). Blur matches nhentai exactly: shared global state,
+ * default ON, tapping the poster toggles blur on/off. The Source button opens hanime.tv. */
 function HanimeCard({
   item,
   blurred,
   onToggleBlur,
   dimmed,
   onToggleDim,
-  onMoreLikeThis,
   current = true,
   priority,
   nearActive = false,
@@ -115,11 +111,7 @@ function HanimeCard({
       setTitleExpanded(false)
       return
     }
-    if (blurred) {
-      onToggleBlur()
-      return
-    }
-    window.open(item.url, "_blank", "noreferrer")
+    onToggleBlur()
   }
 
   return (
@@ -146,19 +138,6 @@ function HanimeCard({
         </p>
       )}
 
-      {/* Play affordance: catalogue cards link out, they do not
-          play in-app. Hidden while blurred (tap reveals first). */}
-      {!blurred && !imgError ? (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-[6] flex items-center justify-center"
-        >
-          <span className="flex h-20 w-20 items-center justify-center rounded-full bg-black/50 backdrop-blur text-3xl text-white">
-            ▶
-          </span>
-        </div>
-      ) : null}
-
       {imgError && poster ? (
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
           <div className="ui-zoom pointer-events-auto flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-black/85 backdrop-blur px-6 py-5">
@@ -169,9 +148,9 @@ function HanimeCard({
                 setRetryNonce((n) => n + 1)
               }}
               aria-label="Retry loading this poster"
-              className="px-5 py-3 text-sm font-medium"
+              title="Retry"
             >
-              Retry
+              <span aria-hidden="true" className="btn-glyph">↻</span>
             </PillButton>
           </div>
         </div>
@@ -195,7 +174,7 @@ function HanimeCard({
               aria-expanded={true}
               aria-label="Collapse title"
               onClick={() => setTitleExpanded(false)}
-              className="block w-full min-h-12 max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full btn-uniform-height max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               <span className="text-base font-medium leading-snug break-words">
                 {item.title}
@@ -218,7 +197,7 @@ function HanimeCard({
               type="button"
               aria-expanded={false}
               onClick={() => setTitleExpanded(true)}
-              className="block w-full min-h-12 rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full btn-uniform-height rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               {condensedTitle}
             </button>
@@ -232,18 +211,9 @@ function HanimeCard({
           </p>
         </div>
 
-        {onMoreLikeThis ? (
-          <div className={chromeClass}>
-            <PillButton
-              onClick={() => onMoreLikeThis(item.id)}
-              aria-label={`More like this #${item.id}`}
-              className={`backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 font-medium transition-colors duration-150`}
-            >
-              <span aria-hidden="true">✦</span>
-              <span className="[@media(max-height:500px)]:hidden"> More like this</span>
-            </PillButton>
-          </div>
-        ) : null}
+        <div className={chromeClass}>
+          <LikeButton source="hanime" id={item.id} />
+        </div>
 
         {/* Dim toggle — never chrome-hidden (only dim exit);
             while dimmed it stays discoverable: near-full opacity,
@@ -253,56 +223,40 @@ function HanimeCard({
           onClick={onToggleDim}
           aria-pressed={dimmed}
           aria-label={dimmed ? "Dim: ON — show UI" : "Dim: OFF"}
-          className={`backdrop-blur ${ACTION_STACK} px-5 py-2 font-medium ${
+          title={dimmed ? "Show UI" : "Dim"}
+          className={`backdrop-blur ${ACTION_STACK} ${
             dimmed
               ? "bg-black/60 opacity-90 hover:opacity-100 focus-visible:opacity-100"
               : ""
           }`}
         >
-          <span aria-hidden="true" className="text-xl">
+          <span aria-hidden="true" className="btn-glyph">
             {dimmed ? "☀︎" : "◐"}
           </span>
-          <span className="text-xs">{dimmed ? "Show UI" : "Dim"}</span>
         </PillButton>
 
         <div
           className={`flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-2 ${chromeClass}`}
         >
-          {/* Watch is the 64px primary; Source the 48px-min
-              secondary. Icon-over-label word pills, lower-right
-              thumb zone (top bar stays source/mode/filters). */}
           <a
             href={item.url}
             target="_blank"
-            rel="noreferrer"
-            aria-label="Watch on hanime.tv (opens in new tab)"
-            onPointerDown={onPressHaptic}
-            className={`${PILL_BASE} backdrop-blur ${ACTION_PRIMARY} ${ACTION_STACK} px-6 py-2 font-medium`}
-          >
-            <span aria-hidden="true" className="text-xl">▶︎</span>
-            <span className="text-xs">Watch</span>
-          </a>
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             aria-label="Source (opens in new tab)"
+            title="Source"
             onPointerDown={onPressHaptic}
-            className={`${PILL_BASE} backdrop-blur ${ACTION_STACK} px-5 py-2 font-medium`}
+            className={`${PILL_BASE} backdrop-blur ${ACTION_STACK}`}
           >
-            <span aria-hidden="true" className="text-xl">↗︎</span>
-            <span className="text-xs">Source</span>
+            <span aria-hidden="true" className="btn-glyph">↗︎</span>
           </a>
         </div>
       </div>
 
-      {/* Tap layer: reveal when blurred, open hanime.tv when clear.
+      {/* Tap layer: toggles blur, exactly like SauceCard.
           No focus ring, same ruling as SauceCard's tap layer. */}
       <button
         type="button"
-        aria-label={
-          blurred ? "Reveal poster" : `Watch ${item.title} on hanime.tv`
-        }
+        aria-label={blurred ? "Reveal poster" : "Blur poster"}
         onClick={onTap}
         className="sauce-swipe-layer absolute inset-0 z-[5] cursor-default focus-visible:outline-none"
       />

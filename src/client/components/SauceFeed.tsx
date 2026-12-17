@@ -56,8 +56,6 @@ export default function SauceFeed() {
     applyFilters,
     clearFilters,
     setPopularWindow,
-    moreLikeThis,
-    clearSimilar,
     exhaustedWithFilters,
     error,
     loadingMore,
@@ -243,39 +241,21 @@ export default function SauceFeed() {
     },
     [setPopularWindow],
   )
-  const handleMoreLikeThis = useCallback(
-    (id: number) => {
-      moreLikeThis(id)
-      setAnnouncement(`More like #${id}`)
-    },
-    [moreLikeThis],
-  )
-  const handleClearSimilar = useCallback(() => {
-    clearSimilar()
-    setAnnouncement(popular ? "Popular feed" : "Random feed")
-  }, [clearSimilar, popular])
 
-  // F opens filters, M is more-like-this on the current card.
-  // Guarded like the arrow keys (never while typing or on a
-  // control), and inert while dimmed or the panel is open — dim
-  // hides the chrome these shortcuts belong to.
-  const currentItemId = items[activeIndex]?.id
+  // F opens filters. Guarded like the arrow keys (never while
+  // typing or on a control), inert while dimmed/panel open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || filtersOpen || dimmed) return
       if (shouldIgnoreFeedShortcuts(e)) return
-      const key = e.key.toLowerCase()
-      if (key === "f") {
+      if (e.key.toLowerCase() === "f") {
         e.preventDefault()
         setFiltersOpen(true)
-      } else if (key === "m" && currentItemId !== undefined) {
-        e.preventDefault()
-        handleMoreLikeThis(currentItemId)
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [filtersOpen, dimmed, currentItemId, handleMoreLikeThis])
+  }, [filtersOpen, dimmed])
 
   const filterPanel = filtersOpen ? (
     <FilterPanel
@@ -286,9 +266,6 @@ export default function SauceFeed() {
     />
   ) : null
 
-  // Top chrome shared by the empty and feed views: source |
-  // mode | filters, with the popular-window sub-pill or the
-  // more-like-this context chip under the toggle.
   const topChrome = (onModeSwitch: (next: boolean) => void) => (
     <>
       <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
@@ -302,22 +279,7 @@ export default function SauceFeed() {
         expanded={filtersOpen}
         onClick={() => setFiltersOpen(true)}
       />
-      {similarTo ? (
-        <div
-          className="ui-zoom fixed left-1/2 top-[calc(max(0.75rem,env(safe-area-inset-top))+4.25rem)] z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/20 bg-white/10 py-1 pl-4 pr-1 text-sm font-medium text-white backdrop-blur"
-          title="Filters still apply"
-        >
-          <span>Like #{similarTo.id}</span>
-          <button
-            type="button"
-            aria-label="Exit more like this"
-            onClick={handleClearSimilar}
-            className="grid h-12 w-12 min-h-12 min-w-12 place-items-center rounded-full text-base leading-none transition-colors duration-150 hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
-          >
-            ×
-          </button>
-        </div>
-      ) : popular && source === "nhentai" ? (
+      {popular && source === "nhentai" ? (
         <PopularWindow value={popularWindow} onChange={handleWindowChange} />
       ) : null}
     </>
@@ -345,15 +307,18 @@ export default function SauceFeed() {
         <PillButton
           accent
           onClick={() => setFiltersOpen(true)}
-          className="px-8 py-4 text-base font-medium transition-colors duration-150"
+          aria-label="Edit filters"
+          title="Edit filters"
         >
-          Edit filters
+          <span aria-hidden="true" className="btn-glyph">✎</span>
         </PillButton>
         <PillButton
           onClick={handleClearFilters}
-          className="px-8 py-4 text-base font-medium backdrop-blur transition-colors duration-150"
+          aria-label="Clear filters"
+          title="Clear filters"
+          className="backdrop-blur"
         >
-          Clear filters
+          <span aria-hidden="true" className="btn-glyph">×</span>
         </PillButton>
       </div>
     </>
@@ -383,8 +348,8 @@ export default function SauceFeed() {
         ) : error ? (
           <>
             <p className="text-sm text-neutral-400">{error}</p>
-            <PillButton accent onClick={retry} className="px-8 py-4 text-base font-medium transition-colors duration-150">
-              Tap to retry
+            <PillButton accent onClick={retry} aria-label="Tap to retry" title="Tap to retry">
+              <span aria-hidden="true" className="btn-glyph">↻</span>
             </PillButton>
           </>
         ) : (
@@ -441,9 +406,11 @@ export default function SauceFeed() {
             <button
               type="button"
               onClick={retry}
-              className="min-h-12 px-5 py-3 text-sm font-medium text-white underline underline-offset-2 rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black"
+              aria-label="Retry"
+              title="Retry"
+              className="btn-uniform btn-press text-white rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember focus-visible:ring-offset-2 focus-visible:ring-offset-black"
             >
-              Retry
+              <span aria-hidden="true" className="btn-glyph">↻</span>
             </button>
           </div>
         </div>
@@ -477,7 +444,6 @@ export default function SauceFeed() {
               onToggleBlur={toggleBlur}
               dimmed={dimmed}
               onToggleDim={toggleDim}
-              onMoreLikeThis={handleMoreLikeThis}
               current={i === activeIndex}
               priority={i - activeIndex <= 1 ? "high" : "low"}
               nearActive={Math.abs(i - activeIndex) <= 1}
@@ -490,7 +456,6 @@ export default function SauceFeed() {
               onToggleBlur={toggleBlur}
               dimmed={dimmed}
               onToggleDim={toggleDim}
-              onMoreLikeThis={handleMoreLikeThis}
               current={i === activeIndex}
               priority={i - activeIndex <= 1 ? "high" : "low"}
               nearActive={Math.abs(i - activeIndex) <= 1}

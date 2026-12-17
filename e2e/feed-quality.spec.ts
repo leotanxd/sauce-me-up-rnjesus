@@ -142,21 +142,17 @@ test("popular window sub-pill sends popularWindow", async ({ page }) => {
   ).toBeVisible();
 });
 
-test("more like this seeds similarTo and the chip exits", async ({ page }) => {
-  const bodies = await stubFeed(page);
+test("heart like toggles, persists, no notification", async ({ page }) => {
+  await stubFeed(page);
   await gotoFeed(page);
-
   const card = page.locator("article:not([aria-hidden])").first();
-  await card.getByRole("button", { name: /More like this #\d+/ }).click();
-
-  await expect
-    .poll(() => bodies.at(-1)?.similarTo?.id)
-    .toBeGreaterThan(0);
-  const seed = bodies.at(-1)?.similarTo?.id;
-  await expect(page.getByText(`Like #${seed}`, { exact: true })).toBeVisible();
-
-  await page.getByRole("button", { name: "Exit more like this" }).click();
-  await expect(page.getByText(`Like #${seed}`, { exact: true })).toHaveCount(0);
+  await expect(card.getByRole("button", { name: /More like this/ })).toHaveCount(0);
+  const heart = card.getByRole("button", { name: /^Like #\d+$/ });
+  await heart.click();
+  await expect(card.getByRole("button", { name: /^Unlike #\d+$/ })).toBeVisible();
+  await expect(page.getByText(/^Like #\d+$/)).toHaveCount(0);
+  const stored = await page.evaluate(() => localStorage.getItem("sauce-likes-v1"));
+  expect(JSON.parse(stored ?? "{}").nhentai.length).toBeGreaterThan(0);
 });
 
 test("exhausted with filters offers Edit/Clear and recovers", async ({
@@ -207,6 +203,12 @@ test("top bar fits 360px and 320px without overlap", async ({ page }) => {
       expect(source.x + source.width).toBeLessThanOrEqual(mode.x + 1);
       expect(mode.x + mode.width).toBeLessThanOrEqual(filters.x + 1);
       expect(filters.x + filters.width).toBeLessThanOrEqual(width);
+      // One uniform responsive button size: same height across
+      // the top bar, filters square, >=44px touch floor.
+      expect(Math.abs(source.height - mode.height)).toBeLessThanOrEqual(1);
+      expect(Math.abs(filters.height - mode.height)).toBeLessThanOrEqual(1);
+      expect(Math.abs(filters.width - filters.height)).toBeLessThanOrEqual(1);
+      expect(filters.height).toBeGreaterThanOrEqual(44);
     }
   }
 });

@@ -49,7 +49,7 @@ const item: HanimeItem = {
 }
 
 describe("HanimeCard", () => {
-  it("blurred tap reveals; clear tap opens hanime.tv", () => {
+  it("tap toggles blur both ways, never opens hanime.tv", () => {
     const onToggleBlur = vi.fn()
     const open = vi.spyOn(window, "open").mockImplementation(() => null)
     const { rerender } = render(
@@ -73,11 +73,12 @@ describe("HanimeCard", () => {
         onToggleDim={vi.fn()}
       />,
     )
-    fireEvent.click(
-      screen.getByRole("button", { name: /Watch .* on hanime\.tv/ }),
-    )
-    expect(open).toHaveBeenCalledWith(item.url, "_blank", "noreferrer")
+    fireEvent.click(screen.getByRole("button", { name: "Blur poster" }))
+    expect(onToggleBlur).toHaveBeenCalledTimes(2)
+    expect(open).not.toHaveBeenCalled()
     expect(screen.getByText(/1\.2M views/)).toBeTruthy()
-    expect(screen.getByRole("link", { name: /Watch on hanime\.tv/ })).toBeTruthy()
+    expect(screen.queryByRole("link", { name: /Watch/ })).toBeNull()
+    const src = screen.getByRole("link", { name: /Source/ })
+    expect(src.getAttribute("rel")).toContain("noopener")
   })
 })

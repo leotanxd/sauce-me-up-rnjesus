@@ -115,14 +115,45 @@ body {
    any scroll/snap geometry. */
 .ui-zoom { zoom: var(--ui-zoom, 1); }
 
-/* Button redesign tokens: 48px thumb minimum for every control,
-   64px primary slot (Watch / Source / page arrows — and the
-   reserved Like slot, which will reuse --action-primary when the
-   like feature lands; no like UI exists yet). Mirrored as
-   ACTION_MIN / ACTION_PRIMARY utilities in ui/PillButton.tsx. */
+/* Uniform button size (Leo): ONE responsive token for every
+   button — icon buttons are exactly --btn-size square, word
+   pills (category/mode switches, menus, panel actions) share
+   the same height. Scales with the smaller viewport dimension,
+   floored at 44px for touch, capped at 64px on desktop.
+   .ui-zoom still multiplies on top. */
 :root {
-  --action-min: 3rem;
-  --action-primary: 4rem;
+  --btn-size: clamp(2.75rem, 13vmin, 4rem);
+  --action-min: var(--btn-size);
+  --action-primary: var(--btn-size);
+}
+@layer components {
+.btn-uniform {
+  width: var(--btn-size);
+  height: var(--btn-size);
+  min-width: var(--btn-size);
+  min-height: var(--btn-size);
+  flex: none;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+.btn-uniform-height {
+  height: var(--btn-size);
+  min-height: var(--btn-size);
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.btn-word {
+  width: auto;
+  min-width: var(--btn-size);
+  height: var(--btn-size);
+  min-height: var(--btn-size);
+  padding: 0 1.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.btn-glyph { font-size: calc(var(--btn-size) * 0.44); line-height: 1; }
 }
 
 /* Press feedback, shared by PillButton, the Watch/Source links,

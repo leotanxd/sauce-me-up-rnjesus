@@ -40,11 +40,12 @@ describe("FiltersPill", () => {
     expect(pill.getAttribute("aria-haspopup")).toBe("dialog")
   })
 
-  it("is icon-only under 480px (label hidden by class)", () => {
+  it("is icon-only at every width, uniform size, word kept in aria/title", () => {
     render(<FiltersPill count={0} expanded={false} onClick={() => {}} />)
-    const label = screen.getByText("Filters")
-    expect(label.className).toContain("hidden")
-    expect(label.className).toContain("min-[480px]:inline")
+    const pill = screen.getByRole("button", { name: "Filters" })
+    expect(pill.textContent).not.toContain("Filters")
+    expect(pill.className).toContain("btn-uniform")
+    expect(pill.getAttribute("title")).toBe("Filters")
   })
 })
 

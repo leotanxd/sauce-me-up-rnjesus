@@ -15,11 +15,10 @@ import { useImageZoom } from "../hooks/useImageZoom"
 import { isStripImage } from "../lib/aspect"
 import { loadImageMeta } from "../lib/loadImageMeta"
 import { waitForImage } from "../lib/waitForImage"
+import LikeButton from "./ui/LikeButton"
 import PillButton, {
-  ACTION_PRIMARY,
   ACTION_STACK,
   PILL_BASE,
-  PILL_LG,
   onPressHaptic,
 } from "./ui/PillButton"
 
@@ -92,8 +91,6 @@ type Props = {
   dimmed: boolean
   /** Toggle dim mode; this card's Dim pill stays available while dimmed. */
   onToggleDim: () => void
-  /** More-like-this: seed a similarity feed from this card. */
-  onMoreLikeThis?: (id: number) => void
   /**
    * The feed's current card (the one at the scroll position).
    * Mounted neighbours get current=false: they are made inert and
@@ -124,7 +121,7 @@ type Props = {
  * as a button in the right-side column that expands the full title
  * in a narrow panel; a short title is plain text there.
  */
-function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLikeThis, current = true, priority, nearActive = false }: Props) {
+function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current = true, priority, nearActive = false }: Props) {
   const { cardRef, isActive, currentSrc, pageIdx, totalPages, goToPage, loadingPages } =
     useGalleryPages(sauce)
   const [titleExpanded, setTitleExpanded] = useState(false)
@@ -624,8 +621,8 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
         <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
           <div className="ui-zoom pointer-events-auto flex flex-col items-center gap-3 rounded-2xl border border-white/15 bg-black/85 backdrop-blur px-6 py-5">
             <p className="text-sm text-white">This page didn't load.</p>
-            <PillButton onClick={retryImage} aria-label="Retry loading this page" className="px-5 py-3 text-sm font-medium">
-              Retry
+            <PillButton onClick={retryImage} aria-label="Retry loading this page" title="Retry">
+              <span aria-hidden="true" className="btn-glyph">↻</span>
             </PillButton>
           </div>
         </div>
@@ -672,7 +669,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
               aria-expanded={true}
               aria-label="Collapse title"
               onClick={() => setTitleExpanded(false)}
-              className="block w-full min-h-12 max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full btn-uniform-height max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               <span className="text-base font-medium leading-snug break-words">{sauce.title}</span>
             </button>
@@ -681,7 +678,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
               type="button"
               aria-expanded={false}
               onClick={() => setTitleExpanded(true)}
-              className="block w-full min-h-12 rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full btn-uniform-height rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right text-base font-medium leading-snug break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               {condensedTitle}
             </button>
@@ -704,18 +701,9 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
           </p>
         </div>
 
-        {onMoreLikeThis ? (
-          <div className={chromeClass}>
-            <PillButton
-              onClick={() => onMoreLikeThis(sauce.id)}
-              aria-label={`More like this #${sauce.id}`}
-              className={`backdrop-blur ${PILL_LG} [@media(max-height:560px)]:py-3 font-medium transition-colors duration-150`}
-            >
-              <span aria-hidden="true">✦</span>
-              <span className="[@media(max-height:500px)]:hidden"> More like this</span>
-            </PillButton>
-          </div>
-        ) : null}
+        <div className={chromeClass}>
+          <LikeButton source="nhentai" id={sauce.id} />
+        </div>
 
         {/* Dim toggle — never chrome-hidden: it is the only exit
             from dim mode. Icon-over-label word pill in the thumb
@@ -727,16 +715,16 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
           onClick={onToggleDim}
           aria-pressed={dimmed}
           aria-label={dimmed ? "Dim: ON — show UI" : "Dim: OFF"}
-          className={`backdrop-blur ${ACTION_STACK} px-5 py-2 font-medium ${
+          title={dimmed ? "Show UI" : "Dim"}
+          className={`backdrop-blur ${ACTION_STACK} ${
             dimmed
               ? "bg-black/60 opacity-90 hover:opacity-100 focus-visible:opacity-100"
               : ""
           }`}
         >
-          <span aria-hidden="true" className="text-xl">
+          <span aria-hidden="true" className="btn-glyph">
             {dimmed ? "☀︎" : "◐"}
           </span>
-          <span className="text-xs">{dimmed ? "Show UI" : "Dim"}</span>
         </PillButton>
 
         {/* rail — source link and page arrows, at the corner */}
@@ -744,32 +732,32 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, onMoreLi
           <a
             href={sauce.url}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             aria-label="Source (opens in new tab)"
+            title="Source"
             onPointerDown={onPressHaptic}
-            className={`${PILL_BASE} backdrop-blur ${ACTION_PRIMARY} ${ACTION_STACK} px-6 py-2 font-medium`}
+            className={`${PILL_BASE} backdrop-blur ${ACTION_STACK}`}
           >
-            <span aria-hidden="true" className="text-xl">↗︎</span>
-            <span className="text-xs">Source</span>
+            <span aria-hidden="true" className="btn-glyph">↗︎</span>
           </a>
           <div className="flex items-center gap-2">
             <PillButton
               onClick={() => page(-1)}
               disabled={pageIdx === 0}
               aria-label="Previous page"
-              className="backdrop-blur flex h-16 w-16 [@media(max-height:560px)]:h-12 [@media(max-height:560px)]:w-12 flex-col items-center justify-center gap-0.5 font-medium leading-none"
+              title="Previous page"
+              className="backdrop-blur"
             >
-              <span aria-hidden="true" className="text-3xl">‹</span>
-              <span aria-hidden="true" className="text-[10px] [@media(max-height:560px)]:hidden">Prev</span>
+              <span aria-hidden="true" className="btn-glyph">‹</span>
             </PillButton>
             <PillButton
               onClick={() => page(1)}
               disabled={totalPages !== undefined && pageIdx >= totalPages - 1}
               aria-label="Next page"
-              className="backdrop-blur flex h-16 w-16 [@media(max-height:560px)]:h-12 [@media(max-height:560px)]:w-12 flex-col items-center justify-center gap-0.5 font-medium leading-none"
+              title="Next page"
+              className="backdrop-blur"
             >
-              <span aria-hidden="true" className="text-3xl">›</span>
-              <span aria-hidden="true" className="text-[10px] [@media(max-height:560px)]:hidden">Next</span>
+              <span aria-hidden="true" className="btn-glyph">›</span>
             </PillButton>
           </div>
         </div>

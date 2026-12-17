@@ -60,7 +60,7 @@ export default function PopularWindow({ value, onChange }: Props) {
         aria-expanded={open}
         aria-label={`Popular window: ${current.label}. Change window`}
         onClick={() => setOpen((value) => !value)}
-        className={`${PILL_BASE} flex min-h-11 items-center gap-1 px-4 py-2 text-sm font-medium backdrop-blur transition-colors duration-150`}
+        className={`${PILL_BASE} btn-word gap-1 text-sm font-medium backdrop-blur`}
       >
         {current.label}
         <span aria-hidden="true" className="text-xs">
@@ -81,7 +81,7 @@ export default function PopularWindow({ value, onChange }: Props) {
               role="menuitemradio"
               aria-checked={entry.id === value}
               onClick={() => select(entry.id)}
-              className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-base font-medium text-white transition-colors duration-150 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="btn-uniform-height flex w-full items-center justify-between gap-3 rounded-xl px-3 text-left text-base font-medium text-white transition-colors duration-150 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               {entry.label}
               {entry.id === value ? (
