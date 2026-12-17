@@ -1,13 +1,12 @@
 # Single-service TypeScript monolith image: builds the React client
 # and Node server, then serves /api/* and the built frontend together.
-# Base image is digest-pinned; refresh procedure in docs/DEPLOY.md.
+# Base image is digest-pinned.
 
 FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS build
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . ./
-RUN mkdir -p public && cp web/public/loading-girl-v1.mp4 web/public/loading-girl-poster.jpg public/
 RUN npm run typecheck && npm run build && npm prune --omit=dev
 
 FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
