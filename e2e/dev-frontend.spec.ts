@@ -94,7 +94,7 @@ test("vite dev frontend renders a card against the typescript stub", async ({
 
     vite = spawnLogged(
       path.join(REPO, "node_modules", ".bin", "vite"),
-      ["--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
+      ["--config", "config/vite.config.ts", "--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
       { VITE_API_BASE: `http://127.0.0.1:${appPort}` },
     );
     await waitForOk(`http://127.0.0.1:${vitePort}/`);

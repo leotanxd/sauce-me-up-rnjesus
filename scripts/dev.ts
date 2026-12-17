@@ -37,7 +37,7 @@ run(process.execPath, ["dist/server.mjs"], {
   PORT: process.env.PORT ?? "8000",
   FRONTEND_DIST: process.env.FRONTEND_DIST ?? "dist/client",
 });
-run("npx", ["vite", "--host", "127.0.0.1", "--port", "5173"], process.env);
+run("npx", ["vite", "--config", "config/vite.config.ts", "--host", "127.0.0.1", "--port", "5173"], process.env);
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {

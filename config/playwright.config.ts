@@ -5,7 +5,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
-  testDir: "./e2e",
+  testDir: "../e2e",
   testMatch: "*.spec.ts",
   testIgnore: "dev-frontend.spec.ts",
   timeout: 60_000,
@@ -21,7 +21,7 @@ export default defineConfig({
     { name: "mobile", use: { ...devices["Pixel 7"] } },
   ],
   webServer: {
-    command: "node dist/stub-server.mjs",
+    command: "node ../dist/stub-server.mjs",
     url: "http://127.0.0.1:8901/api/health",
     env: { E2E_APP_PORT: "8901", E2E_IMG_PORT: "8902" },
     reuseExistingServer: !process.env.CI,
