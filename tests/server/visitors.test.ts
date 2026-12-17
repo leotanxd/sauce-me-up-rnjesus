@@ -89,7 +89,16 @@ describe("GET /api/visitors", () => {
     if (!addr || typeof addr === "string") throw new Error("no address");
     const base = `http://127.0.0.1:${addr.port}`;
 
-    const before = await fetch(`${base}/api/visitors`).then((r) => r.json());
+    interface VisitorsResponse {
+      enabled: boolean;
+      totalUniqueToday: number;
+      totalUniqueSinceBoot: number;
+      newLastHour: number;
+      bootAt: string;
+    }
+    const before = (await fetch(`${base}/api/visitors`).then((r) =>
+      r.json(),
+    )) as VisitorsResponse;
     expect(before).toMatchObject({ enabled: true, totalUniqueToday: 0 });
 
     await fetch(`${base}/`, { headers: { "user-agent": UA } });
@@ -100,7 +109,9 @@ describe("GET /api/visitors", () => {
     });
     await fetch(`${base}/`, { headers: { "user-agent": "Googlebot/2.1" } });
 
-    const after = await fetch(`${base}/api/visitors`).then((r) => r.json());
+    const after = (await fetch(`${base}/api/visitors`).then((r) =>
+      r.json(),
+    )) as VisitorsResponse;
     expect(after.totalUniqueToday).toBe(2);
     expect(after.totalUniqueSinceBoot).toBe(2);
     expect(after.newLastHour).toBe(2);
