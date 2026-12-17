@@ -5,10 +5,12 @@ import ModeToggle from "./ModeToggle"
 import PillButton from "./ui/PillButton"
 import { useSauceFeed } from "../hooks/useSauceFeed"
 import { useUiZoom } from "../hooks/useUiZoom"
+import { BUFFER_TARGET } from "../lib/config"
 import { preconnectImageOrigin } from "../lib/preconnect"
+import { preloadThumbs } from "../lib/preloadThumbs"
 
 /**
- * The scroll-snap sauce feed. All state and behaviour (one-ahead
+ * The scroll-snap sauce feed. All state and behaviour (deep-buffer
  * prefetching, dedupe, mode switching, keyboard nav, dim mode)
  * lives in useSauceFeed; this component is layout, plus the two
  * presentation concerns that belong to it: the screen-reader
@@ -26,6 +28,7 @@ export default function SauceFeed() {
     toggleDim,
     popular,
     switchMode,
+    prefetchMode,
     error,
     loadingMore,
     waitSeconds,
@@ -64,12 +67,21 @@ export default function SauceFeed() {
       setAnnouncement("Source is busy. Retrying shortly.")
     }
   }, [waitSeconds])
-  // Preconnect the image origins of the active and next cards so
-  // scrolling to the next sauce skips DNS/TLS for its image host.
+  // Preconnect the image origins of the active + buffered cards
+  // (cap 4 inside preconnect) and preload+decode their
+  // thumbnails, so a fast swipe lands on an already-painted card
+  // (TikTok-fast scroll Slice B). Thumbnails only; full images
+  // keep SauceCard's 700 ms dwell rule.
   useEffect(() => {
-    for (const item of [items[activeIndex], items[activeIndex + 1]]) {
+    const buffered = items.slice(activeIndex, activeIndex + BUFFER_TARGET + 1)
+    for (const item of buffered) {
       preconnectImageOrigin(item?.thumbnailUrl ?? item?.firstImageUrl)
     }
+    preloadThumbs(
+      items
+        .slice(activeIndex + 1, activeIndex + BUFFER_TARGET + 1)
+        .map((item) => item.thumbnailUrl ?? item.firstImageUrl),
+    )
   }, [items, activeIndex])
   const liveRegion = (
     <div className="sr-only" aria-live="polite" aria-atomic="true">
@@ -96,6 +108,8 @@ export default function SauceFeed() {
     if (leaving) {
       window.clearTimeout(leaveTimerRef.current)
       setLeaving(false)
+      // switchMode cancels the fade prefetch itself when `next`
+      // is the current mode again.
       switchMode(next)
       return
     }
@@ -107,6 +121,9 @@ export default function SauceFeed() {
       switchMode(next)
       return
     }
+    // Start the incoming feed's first fetch now so it overlaps
+    // the fade instead of starting after it (Slice D).
+    prefetchMode(next)
     setLeaving(true)
     leaveTimerRef.current = window.setTimeout(() => {
       setLeaving(false)
@@ -199,28 +216,33 @@ export default function SauceFeed() {
           // height/snap geometry is identical and scrolling is
           // undisturbed; a placeholder has no img, hooks, or network.
           Math.abs(i - activeIndex) > 2 ? (
-            <div key={`${sauce.id}-${i}`} className="sauce-card" aria-hidden="true" />
+            <div key={sauce.id} className="sauce-card" aria-hidden="true" />
           ) : (
             <SauceCard
-              key={`${sauce.id}-${i}`}
+              key={sauce.id}
               sauce={sauce}
               blurred={blurred}
               onToggleBlur={toggleBlur}
               dimmed={dimmed}
               onToggleDim={toggleDim}
               current={i === activeIndex}
+              priority={i - activeIndex <= 1 ? "high" : "low"}
+              nearActive={Math.abs(i - activeIndex) <= 1}
             />
           ),
         )}
-        {/* The next slot while a prefetch is in flight (or a 503
-            wait is running): an inline placeholder with the same
+        {/* The next slot while a refill is in flight (or a 503
+            wait is running) AND the buffer is actually empty —
+            with a deep buffer this is near-unreachable in normal
+            scrolling. An inline placeholder with the same
             .sauce-card snap geometry as a real card, so when the
             sauce lands and takes this slot there is no scroll
             jump — and the card being read is never covered. The
             waiting label is static text set when the wait starts
             (no ticking countdown); LoadingGirl's role="status"
             announces it without extra wiring. */}
-        {(loadingMore || waitSeconds !== null) && (
+        {(loadingMore || waitSeconds !== null) &&
+          items.length - 1 - activeIndex <= 0 && (
           <div className="sauce-card flex items-center justify-center">
             <LoadingGirl
               small

@@ -95,6 +95,14 @@ type Props = {
    * rendered standalone is its own current card (the default).
    */
   current?: boolean
+  /**
+   * Image fetch priority from the feed's distance to active
+   * (active/+1 high, further buffered low) — flips BEFORE the
+   * swipe, unlike the per-card IntersectionObserver isActive.
+   */
+  priority?: "high" | "low"
+  /** Active ±1: carries will-change for the snap animation. */
+  nearActive?: boolean
 }
 
 /**
@@ -108,7 +116,7 @@ type Props = {
  * as a button in the right-side column that expands the full title
  * in a narrow panel; a short title is plain text there.
  */
-function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current = true }: Props) {
+function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current = true, priority, nearActive = false }: Props) {
   const { cardRef, isActive, currentSrc, pageIdx, totalPages, goToPage, loadingPages } =
     useGalleryPages(sauce)
   const [titleExpanded, setTitleExpanded] = useState(false)
@@ -445,7 +453,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
     <article
       ref={cardRef}
       aria-hidden={!current || undefined}
-      className="sauce-card relative flex items-center justify-center bg-black overflow-hidden"
+      className={`sauce-card relative flex items-center justify-center bg-black overflow-hidden${nearActive ? " will-change-transform" : ""}`}
     >
       {/* Outgoing page, kept mounted underneath during a slide so
           the incoming page slides over a real picture, never over
@@ -506,7 +514,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
                 aria-hidden={blurred}
                 draggable={false}
                 decoding="async"
-                fetchPriority={isActive ? "high" : undefined}
+                fetchPriority={priority === "high" || (!priority && isActive) ? "high" : undefined}
                 onLoad={onShownImgLoad}
                 onError={() => setImgError(true)}
                 className={`sauce-img ${blurred ? "is-blurred" : "is-clear"} block h-auto w-full select-none`}
@@ -529,7 +537,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
                 aria-hidden={blurred}
                 draggable={false}
                 decoding="async"
-                fetchPriority={isActive ? "high" : undefined}
+                fetchPriority={priority === "high" || (!priority && isActive) ? "high" : undefined}
                 onLoad={onShownImgLoad}
                 onError={() => setImgError(true)}
                 className={`sauce-img ${blurred ? "is-blurred" : "is-clear"} absolute inset-0 h-full w-full object-contain select-none`}

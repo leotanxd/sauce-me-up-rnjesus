@@ -57,14 +57,16 @@ body {
 .strip-scroll::-webkit-scrollbar { display: none; }
 
 /* Blur toggle — requirement 3: heavy blur + slight zoom so edges don't leak.
-   Radius is responsive (optimization slice 5): small screens get a
-   cheaper radius over the already-low-resolution thumbnail, which
-   still fully obscures the image; desktop keeps 28px. */
+   Radius is responsive: the blurred state renders the
+   low-resolution thumbnail (already soft when upscaled), so a
+   cheaper radius still fully obscures it while cutting the
+   full-screen filter raster cost during scroll (TikTok-fast
+   scroll Slice C: 28→20px desktop, 20→14px small screens). */
 .sauce-img { transition: filter 300ms ease, transform 300ms ease; }
-.sauce-img.is-blurred { filter: blur(28px); transform: scale(1.12); }
+.sauce-img.is-blurred { filter: blur(20px); transform: scale(1.12); }
 .sauce-img.is-clear { filter: blur(0); transform: scale(1); }
 @media (max-width: 639px) {
-  .sauce-img.is-blurred { filter: blur(20px); transform: scale(1.1); }
+  .sauce-img.is-blurred { filter: blur(14px); transform: scale(1.1); }
   /* Cheaper backdrop blur for chrome pills on mobile GPUs. */
   .backdrop-blur { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
 }

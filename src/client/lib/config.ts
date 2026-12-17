@@ -14,6 +14,24 @@ export const BATCH_SIZE = DEFAULT_BATCH_SIZE
  * singles per cycle — different meanings, different values.) */
 export const PREFETCH_ATTEMPTS = 3
 
+/** Unused cards kept ahead of the active one (TikTok-fast scroll,
+ * plan-tiktok-fast-scroll Slice A). The feed refills the shortfall
+ * in ONE /batch call whenever the buffer drops below this, so a
+ * fast swipe lands on an already-appended, thumb-decoded card
+ * instead of racing a cold fetch. 4 covers ~2 fast swipes plus
+ * refill latency, matches the batch default (5) and the server
+ * pick semaphore (4), and bounds waste: at most 4 sauces are
+ * reserved/marked seen unseen on tab close or mode switch. The
+ * sustained rate is still capped by the server token bucket
+ * (15/min, burst 5) — the buffer spends that budget earlier, not
+ * more of it. Named so Leo can tune it after trying testing. */
+export const BUFFER_TARGET = 4
+
+/** Cards retained behind the active one (Slice D). Older items are
+ * trimmed with scrollTop compensation so placeholder DOM and list
+ * reconciliation stay bounded in marathon sessions. */
+export const HISTORY_KEEP = 50
+
 /** Per-fetch abort timeout (ms) for every request after the first.
  * The timeout stack is ordered so a normal request always resolves —
  * or returns its own error — before the client gives up on it:

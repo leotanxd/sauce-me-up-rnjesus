@@ -1,28 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { FeedMode, Sauce } from "../../shared/api-types"
-import { PREFETCH_ATTEMPTS } from "../lib/config"
-import { ApiError, fetchNextSauce } from "../lib/api"
+import { BUFFER_TARGET, HISTORY_KEEP, PREFETCH_ATTEMPTS } from "../lib/config"
+import { ApiError, fetchNextSauce, fetchSauceBatch } from "../lib/api"
 import { shouldIgnoreArrowKeys } from "../lib/keyboard"
 import { loadSeen, scheduleSaveSeen, type SeenLists } from "../lib/seenSauce"
 
 /**
- * The feed state machine: one-ahead prefetching over /next singles,
- * Random | Popular mode switching, and ↑/↓ keyboard navigation.
- * SauceFeed.tsx is left as pure layout over this state.
+ * The feed state machine: deep-buffer prefetching (TikTok-fast
+ * scroll), Random | Popular mode switching, and ↑/↓ keyboard
+ * navigation. SauceFeed.tsx is left as pure layout over this state.
  *
- * The buffer rule is the whole machine: the feed keeps at most ONE
- * unused card ahead of the active one, plus at most one fetch in
- * flight. Whenever that invariant is broken — on mount, on an
- * append, on the active index moving — one fetch cycle runs: it
- * fetches ONE sauce (retrying already-seen results within the
- * cycle, up to PREFETCH_ATTEMPTS), appends it the moment it lands,
- * and persists it as seen at the same moment, so a later failure
- * can never take an appended card back. A cycle ends in exactly
- * one of: an append (the rule re-fires if the buffer is still
- * short), exhaustion (every attempt already-seen), a failure, or
- * a 503 wait (the server's Retry-After becomes a timed auto-retry
- * instead of an error). The last three are terminal states: no
- * further cycle starts until retry() or a mode switch clears them.
+ * The buffer rule is the whole machine: the feed keeps
+ * BUFFER_TARGET unused cards ahead of the active one, plus at
+ * most one fetch cycle in flight. Whenever the buffer drops
+ * below target — on mount, on an append, on the active index
+ * moving — one cycle runs. The FIRST card of a feed comes from a
+ * /next single (it must not wait for a whole batch); refills
+ * fetch the shortfall in ONE /batch call and append every unique
+ * item atomically, persisting seen once, so a later failure can
+ * never take appended cards back. Duplicates (already-seen, or
+ * repeated within a batch) are filtered; a cycle may spend up to
+ * PREFETCH_ATTEMPTS batch calls topping up, and a cycle that
+ * appends nothing at all settles exhausted. The other terminal
+ * states are failure and a 503 wait (the server's Retry-After
+ * becomes a timed auto-retry instead of an error). Terminal
+ * states hold until retry() or a mode switch clears them.
  *
  * The seen set is backed by the persisted per-mode lists in
  * lib/seenSauce (localStorage): a refresh — or a server restart,
@@ -36,6 +38,10 @@ import { loadSeen, scheduleSaveSeen, type SeenLists } from "../lib/seenSauce"
  * into one feed. A client abort does not cancel the server-side
  * pick — it completes and its reservation stands in the server's
  * no-repeat window; only the client-side result is dropped.
+ * SauceFeed starts the incoming mode's first fetch during its
+ * 170 ms fade-out (prefetchMode), so the fetch overlaps the fade
+ * instead of starting after it; switchMode consumes that promise
+ * as the new feed's first single.
  */
 
 type TerminalState = "exhausted" | "failed" | "waiting" | null
@@ -86,96 +92,161 @@ export function useSauceFeed() {
   const feedRef = useRef<HTMLDivElement>(null)
   const popularRef = useRef(false)
   const genRef = useRef(0) // bumped on mode switch; stale cycles discard
+  // The incoming mode's first single, started during the fade-out.
+  const pendingModeRef = useRef<{
+    popular: boolean
+    controller: AbortController
+    promise: Promise<Sauce>
+  } | null>(null)
+  // History trim pending scroll compensation (Slice D): cards to
+  // drop from the front, applied in a layout effect with the
+  // matching scrollTop shift so snap position never jumps.
+  const trimRef = useRef(0)
 
-  // One fetch cycle for generation `gen`: fetch one sauce and
-  // append it, per the machine described above. Never throws.
-  const runCycle = useCallback(async (gen: number) => {
-    const controller = new AbortController()
-    const cycleId = ++cycleIdRef.current
-    cycleRef.current = { id: cycleId, gen, controller }
-    setLoadingMore(true)
-    const mode: FeedMode = popularRef.current ? "popular" : "random"
-    try {
-      for (let attempt = 0; attempt < PREFETCH_ATTEMPTS; attempt++) {
-        const s = await fetchNextSauce(mode, controller.signal)
-        if (genRef.current !== gen) return // stale: discard silently
-        if (seenRef.current.has(s.id)) continue // duplicate: bounded retry
-        // Unique: append NOW; persist is debounced with a
-        // pagehide flush (seenSauce.scheduleSaveSeen).
-        seenRef.current.add(s.id)
-        const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
-        lists[mode] = [...seenRef.current]
-        scheduleSaveSeen(lists)
-        const next = [...itemsRef.current, s]
-        itemsRef.current = next
-        setItems(next)
-        setError(null) // a successful append clears any earlier failure notice
-        return
-      }
-      // Every attempt came back already-seen: the supply is
-      // exhausted for now. Say so — the error pill offers Retry —
-      // instead of leaving the feed silently dead-ended.
-      if (genRef.current === gen) {
-        terminalRef.current = "exhausted"
-        setError("No new sauce right now.")
-      }
-    } catch (error) {
-      // Aborts (mode switch, unmount) and stale generations are
-      // silent: the caller has already moved on.
-      if (isAbortError(error) || genRef.current !== gen) return
-      if (
-        error instanceof ApiError &&
-        error.status === 503 &&
-        error.retryAfterSeconds != null
-      ) {
-        // Capacity/cooldown wait: not an error — the placeholder
-        // carries the message and the auto-retry fires when the
-        // server's window (already clamped by the API layer) ends.
-        // apiFetch's own retries ran first, so this wait is the
-        // second line of defence, not the first.
-        const seconds = error.retryAfterSeconds
-        terminalRef.current = "waiting"
-        setWaitSeconds(seconds)
-        waitTimerRef.current = window.setTimeout(() => {
-          waitTimerRef.current = undefined
-          if (genRef.current !== gen) return
-          terminalRef.current = null
-          setWaitSeconds(null)
-          ensurePrefetchRef.current()
-        }, seconds * 1000)
-      } else {
-        terminalRef.current = "failed"
-        setError("Could not load sauce. Check your connection and try again.")
-      }
-    } finally {
-      // Only the owning cycle clears in-flight state; an aborted
-      // cycle replaced by a newer one must not clear the new cycle.
-      if (cycleRef.current?.id === cycleId) {
-        cycleRef.current = null
-        setLoadingMore(false)
-        // Belt and braces: if this cycle was aborted while the
-        // component is still mounted in the same generation (the
-        // StrictMode simulated-unmount case), re-evaluate the
-        // buffer rule so the feed can never deadlock on loading.
-        if (controller.signal.aborted && mountedRef.current && genRef.current === gen) {
-          ensurePrefetchRef.current()
+  const bufferAhead = useCallback(
+    () => itemsRef.current.length - 1 - activeIndexRef.current,
+    [],
+  )
+
+  // Append unique sauces atomically and persist seen once.
+  // Returns how many were actually appended.
+  const appendUnique = useCallback((mode: FeedMode, batch: Sauce[]): number => {
+    const fresh: Sauce[] = []
+    for (const s of batch) {
+      if (seenRef.current.has(s.id)) continue
+      seenRef.current.add(s.id)
+      fresh.push(s)
+    }
+    if (fresh.length === 0) return 0
+    const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
+    lists[mode] = [...seenRef.current]
+    scheduleSaveSeen(lists)
+    const next = [...itemsRef.current, ...fresh]
+    itemsRef.current = next
+    setItems(next)
+    setError(null) // a successful append clears any earlier failure notice
+    return fresh.length
+  }, [])
+
+  // One fetch cycle for generation `gen`, per the machine above.
+  // `firstSingle` is the mode-switch prefetch promise, consumed as
+  // the initial card when the feed is empty. Never throws.
+  const runCycle = useCallback(
+    async (gen: number, firstSingle?: Promise<Sauce>) => {
+      const controller = new AbortController()
+      const cycleId = ++cycleIdRef.current
+      cycleRef.current = { id: cycleId, gen, controller }
+      setLoadingMore(true)
+      const mode: FeedMode = popularRef.current ? "popular" : "random"
+      try {
+        let appended = 0
+        if (itemsRef.current.length === 0) {
+          // Initial card: a /next single, so first paint never
+          // waits for a batch. Duplicate retries bounded as before.
+          for (let attempt = 0; attempt < PREFETCH_ATTEMPTS; attempt++) {
+            const s =
+              attempt === 0 && firstSingle
+                ? await firstSingle
+                : await fetchNextSauce(mode, controller.signal)
+            if (genRef.current !== gen || controller.signal.aborted) return
+            appended = appendUnique(mode, [s])
+            if (appended > 0) break
+          }
+          if (appended === 0) {
+            if (genRef.current === gen) {
+              terminalRef.current = "exhausted"
+              setError("No new sauce right now.")
+            }
+            return
+          }
+          // First card is in; fall through to batch-fill the buffer
+          // in the same cycle (one in-flight guard covers both).
+        }
+        // Refill: fetch the shortfall in one /batch call per
+        // attempt, topping up while duplicates ate into it.
+        let refillAppended = 0
+        for (let attempt = 0; attempt < PREFETCH_ATTEMPTS; attempt++) {
+          const shortfall = Math.min(BUFFER_TARGET, BUFFER_TARGET - bufferAhead())
+          if (shortfall <= 0) return
+          const batch = await fetchSauceBatch(shortfall, mode, controller.signal)
+          if (genRef.current !== gen || controller.signal.aborted) return
+          refillAppended += appendUnique(mode, batch)
+        }
+        if (bufferAhead() >= BUFFER_TARGET) return
+        if (refillAppended === 0) {
+          // Every attempt came back already-seen: the supply is
+          // exhausted for now. Say so — the error pill offers
+          // Retry — instead of leaving the feed silently dead-ended.
+          if (genRef.current === gen) {
+            terminalRef.current = "exhausted"
+            setError("No new sauce right now.")
+          }
+        }
+        // Partial progress but still short: the loadingMore flip in
+        // finally re-fires the buffer rule for another cycle. Each
+        // such cycle appends ≥1, so this terminates at the target
+        // (or in exhaustion above) — never a spin.
+      } catch (error) {
+        // Aborts (mode switch, unmount) and stale generations are
+        // silent: the caller has already moved on.
+        if (isAbortError(error) || genRef.current !== gen) return
+        if (
+          error instanceof ApiError &&
+          error.status === 503 &&
+          error.retryAfterSeconds != null
+        ) {
+          // Capacity/cooldown wait: not an error — the placeholder
+          // carries the message and the auto-retry fires when the
+          // server's window (already clamped by the API layer) ends.
+          // apiFetch's own retries ran first, so this wait is the
+          // second line of defence, not the first.
+          const seconds = error.retryAfterSeconds
+          terminalRef.current = "waiting"
+          setWaitSeconds(seconds)
+          waitTimerRef.current = window.setTimeout(() => {
+            waitTimerRef.current = undefined
+            if (genRef.current !== gen) return
+            terminalRef.current = null
+            setWaitSeconds(null)
+            ensurePrefetchRef.current()
+          }, seconds * 1000)
+        } else {
+          terminalRef.current = "failed"
+          setError("Could not load sauce. Check your connection and try again.")
+        }
+      } finally {
+        // Only the owning cycle clears in-flight state; an aborted
+        // cycle replaced by a newer one must not clear the new cycle.
+        if (cycleRef.current?.id === cycleId) {
+          cycleRef.current = null
+          setLoadingMore(false)
+          // Belt and braces: if this cycle was aborted while the
+          // component is still mounted in the same generation (the
+          // StrictMode simulated-unmount case), re-evaluate the
+          // buffer rule so the feed can never deadlock on loading.
+          if (controller.signal.aborted && mountedRef.current && genRef.current === gen) {
+            ensurePrefetchRef.current()
+          }
         }
       }
-    }
-  }, [])
+    },
+    [appendUnique, bufferAhead],
+  )
 
   // The buffer rule: start one cycle iff nothing is in flight, no
   // terminal state is holding, and the buffer (unused cards ahead
-  // of the active one) is short — or the feed is empty, when the
-  // cycle is the initial load.
-  const ensurePrefetch = useCallback(() => {
-    const current = cycleRef.current
-    if (current && !current.controller.signal.aborted) return
-    if (terminalRef.current !== null) return
-    const buffer = itemsRef.current.length - 1 - activeIndexRef.current
-    if (itemsRef.current.length > 0 && buffer >= 1) return
-    void runCycle(genRef.current)
-  }, [runCycle])
+  // of the active one) is below BUFFER_TARGET — or the feed is
+  // empty, when the cycle is the initial load.
+  const ensurePrefetch = useCallback(
+    (firstSingle?: Promise<Sauce>) => {
+      const current = cycleRef.current
+      if (current && !current.controller.signal.aborted) return
+      if (terminalRef.current !== null) return
+      if (itemsRef.current.length > 0 && bufferAhead() >= BUFFER_TARGET) return
+      void runCycle(genRef.current, firstSingle)
+    },
+    [runCycle, bufferAhead],
+  )
 
   // The wait timer outlives runCycle's closure; this ref always
   // points at the current ensurePrefetch for it to re-arm through.
@@ -185,11 +256,12 @@ export function useSauceFeed() {
   })
 
   // The rule's trigger: mount (initial load), every append, every
-  // move of the active card, every mode switch. The in-flight and
-  // terminal guards make repeat firings harmless.
+  // move of the active card, every mode switch, and every cycle
+  // end (loadingMore flip — partial-progress top-ups). The
+  // in-flight and terminal guards make repeat firings harmless.
   useEffect(() => {
     ensurePrefetch()
-  }, [items.length, activeIndex, popular, ensurePrefetch])
+  }, [items.length, activeIndex, popular, loadingMore, ensurePrefetch])
 
   // Mounted tracking: StrictMode's simulated unmount flips this
   // false and the remount flips it back before the buffer rule
@@ -201,10 +273,12 @@ export function useSauceFeed() {
     }
   }, [])
 
-  // Unmount: cancel the in-flight cycle and any pending auto-retry.
+  // Unmount: cancel the in-flight cycle, any mode prefetch, and
+  // any pending auto-retry.
   useEffect(
     () => () => {
       cycleRef.current?.controller.abort()
+      pendingModeRef.current?.controller.abort()
       if (waitTimerRef.current !== undefined) {
         window.clearTimeout(waitTimerRef.current)
       }
@@ -219,12 +293,36 @@ export function useSauceFeed() {
     }
   }, [])
 
+  // Start the incoming mode's first fetch NOW (SauceFeed calls
+  // this at fade-out start). No state changes; switchMode
+  // consumes the promise. A second call for the other mode
+  // replaces (aborts) the first.
+  const prefetchMode = useCallback((nextPopular: boolean) => {
+    if (nextPopular === popularRef.current) return
+    if (pendingModeRef.current?.popular === nextPopular) return
+    pendingModeRef.current?.controller.abort()
+    const controller = new AbortController()
+    const promise = fetchNextSauce(nextPopular ? "popular" : "random", controller.signal)
+    // The rejection is consumed in switchMode's cycle; swallow it
+    // here so an abandoned prefetch never logs unhandled.
+    promise.catch(() => {})
+    pendingModeRef.current = { popular: nextPopular, controller, promise }
+  }, [])
+
+  const cancelModePrefetch = useCallback(() => {
+    pendingModeRef.current?.controller.abort()
+    pendingModeRef.current = null
+  }, [])
+
   // Switch between the default whole-catalogue random feed and the
   // currently-popular feed: reset the list and start over in the
   // new mode.
   const switchMode = useCallback(
     (nextPopular: boolean) => {
-      if (nextPopular === popularRef.current) return
+      if (nextPopular === popularRef.current) {
+        cancelModePrefetch()
+        return
+      }
       // Each mode keeps its OWN seen list: stash the outgoing
       // mode's set into its persisted list and load the incoming
       // mode's — so switching back re-applies what that mode has
@@ -241,13 +339,20 @@ export function useSauceFeed() {
       setWaitSeconds(null)
       itemsRef.current = []
       activeIndexRef.current = 0
+      trimRef.current = 0
       setItems([])
       setActiveIndex(0)
       setError(null)
       feedRef.current?.scrollTo({ top: 0 })
-      ensurePrefetch()
+      const pending =
+        pendingModeRef.current?.popular === nextPopular
+          ? pendingModeRef.current
+          : null
+      if (!pending) cancelModePrefetch()
+      pendingModeRef.current = null
+      ensurePrefetch(pending?.promise)
     },
-    [clearWaitTimer, ensurePrefetch],
+    [cancelModePrefetch, clearWaitTimer, ensurePrefetch],
   )
 
   const retry = useCallback(() => {
@@ -258,21 +363,62 @@ export function useSauceFeed() {
     ensurePrefetch()
   }, [clearWaitTimer, ensurePrefetch])
 
+  // History trim (Slice D): once the active card is HISTORY_KEEP
+  // past the front, drop the excess in a layout effect and shift
+  // scrollTop by the same card count before paint, so the snap
+  // position — and the card on screen — never moves. Card keys
+  // are sauce IDs (unique per feed), so mounted cards survive
+  // the reindex without remounting.
+  useLayoutEffect(() => {
+    if (activeIndex <= HISTORY_KEEP) return
+    const trim = activeIndex - HISTORY_KEEP
+    const el = feedRef.current
+    const nextItems = itemsRef.current.slice(trim)
+    itemsRef.current = nextItems
+    activeIndexRef.current = HISTORY_KEEP
+    trimRef.current = trim
+    setItems(nextItems)
+    setActiveIndex(HISTORY_KEEP)
+    if (el && el.clientHeight > 0) {
+      el.scrollTop -= trim * el.clientHeight
+    }
+  }, [activeIndex])
+
   // Feed windowing: SauceFeed mounts only the cards within ±2 of the
   // active index (placeholders keep the scroll geometry identical).
   // With mandatory snap and exactly-100dvh cards, scrollTop at rest
   // is a multiple of the card height, so this index is exact — and it
   // updates continuously during scrolling, which is when mounting
-  // needs to happen.
+  // needs to happen. rAF-coalesced (Slice D): a fling fires many
+  // scroll events per frame; at most one React commit per frame.
+  const scrollRafRef = useRef<number | undefined>(undefined)
   const onFeedScroll = useCallback(() => {
-    const el = feedRef.current
-    if (!el || el.clientHeight <= 0) return
-    const i = Math.round(el.scrollTop / el.clientHeight)
-    if (activeIndexRef.current !== i) {
-      activeIndexRef.current = i
-      setActiveIndex(i)
+    if (scrollRafRef.current !== undefined) return
+    const update = () => {
+      scrollRafRef.current = undefined
+      const el = feedRef.current
+      if (!el || el.clientHeight <= 0) return
+      const i = Math.round(el.scrollTop / el.clientHeight)
+      if (activeIndexRef.current !== i) {
+        activeIndexRef.current = i
+        setActiveIndex(i)
+      }
+    }
+    if (typeof window.requestAnimationFrame === "function") {
+      scrollRafRef.current = window.requestAnimationFrame(update)
+    } else {
+      update()
     }
   }, [])
+
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== undefined) {
+        window.cancelAnimationFrame(scrollRafRef.current)
+      }
+    },
+    [],
+  )
 
   const toggleBlur = useCallback(() => setBlurred((b) => !b), [])
 
@@ -306,6 +452,8 @@ export function useSauceFeed() {
     toggleDim,
     popular,
     switchMode,
+    prefetchMode,
+    cancelModePrefetch,
     error,
     loadingMore,
     waitSeconds,
