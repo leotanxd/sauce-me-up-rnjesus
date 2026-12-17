@@ -44,6 +44,7 @@ import { SearchPool } from "./upstream/pools.js";
 import { HanimePicker } from "./upstream/hanime.js";
 import { CatalogueIndex } from "./upstream/catalogue-index.js";
 import { handleImageRequest } from "./img/index.js";
+import { clientIpForCounting, VisitorCounter } from "./visitors.js";
 
 export interface CreateAppOptions {
   settings?: Partial<Settings>;
@@ -53,6 +54,7 @@ export interface CreateAppOptions {
   catalogue?: CatalogueIndex | null;
   feedSessions?: FeedSessionManager;
   metrics?: Metrics | null;
+  visitors?: VisitorCounter;
   frontendDist?: string | null;
   warmUp?: boolean;
   logger?: Logger;
@@ -69,6 +71,7 @@ export interface SauceApp {
   catalogue: CatalogueIndex | null;
   feedSessions: FeedSessionManager;
   metrics: Metrics | null;
+  visitors: VisitorCounter;
   warmUpPromise: Promise<void>;
   close: () => Promise<void>;
 }
@@ -207,6 +210,10 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       clock,
     });
 
+  const visitors =
+    options.visitors ??
+    new VisitorCounter({ enabled: settings.visitorCountingEnabled });
+
   const frontendDist =
     options.frontendDist === undefined
       ? process.env.FRONTEND_DIST ?? defaultFrontendDist()
@@ -282,6 +289,11 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
               sendJson(req, res, 200, metrics.snapshot());
             }
             return;
+          case "visitors":
+            sendJson(req, res, 200, visitors.snapshot(), {
+              "Cache-Control": "no-store",
+            });
+            return;
           case "next": {
             const { mode, source, window } = parseNextQuery(
               url.searchParams,
@@ -348,6 +360,14 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
             sendJson(req, res, 404, { detail: "Not found." });
             return;
           case "static":
+            // Count real page loads only: GET / (not assets, API,
+            // health, or bots — filtered inside the counter).
+            if (req.method === "GET" && url.pathname === "/") {
+              visitors.record(
+                clientIpForCounting(req),
+                req.headers["user-agent"],
+              );
+            }
             await serveStatic(req, res, url.pathname, url.search);
             return;
         }
@@ -440,6 +460,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     catalogue,
     feedSessions,
     metrics,
+    visitors,
     warmUpPromise,
     close,
   };

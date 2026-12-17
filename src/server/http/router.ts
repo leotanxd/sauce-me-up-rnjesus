@@ -3,6 +3,7 @@
 export type RouteMatch =
   | { kind: "health" }
   | { kind: "metrics" }
+  | { kind: "visitors" }
   | { kind: "next" }
   | { kind: "batch" }
   | { kind: "pages"; galleryId: string }
@@ -35,6 +36,7 @@ function decodeSegment(raw: string): string {
 export function matchRoute(method: string, pathname: string): RouteMatch {
   if (method === "GET" && pathname === "/api/health") return { kind: "health" };
   if (method === "GET" && pathname === "/api/metrics") return { kind: "metrics" };
+  if (method === "GET" && pathname === "/api/visitors") return { kind: "visitors" };
   if (method === "GET" && pathname === "/api/sauce/next") return { kind: "next" };
   if (method === "GET" && pathname === "/api/sauce/batch") return { kind: "batch" };
   const pages = /^\/api\/sauce\/([^/]+)\/pages$/.exec(pathname);

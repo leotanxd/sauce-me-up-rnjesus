@@ -59,6 +59,9 @@ export interface Settings {
    * title dedupe): kill switch FEED_QUALITY_ENABLED=0 rejects the
    * new params (503) and restores pure legacy behaviour. */
   feedQualityEnabled: boolean;
+  /** Unique-visitor counting: kill switch
+   * VISITOR_COUNTING_ENABLED=0 (hashes only, daily-rotating). */
+  visitorCountingEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
@@ -106,6 +109,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   feedMaxConcurrentCreates: 4,
   feedBodyMaxBytes: 16_384,
   feedQualityEnabled: true,
+  visitorCountingEnabled: true,
 });
 
 export function createSettings(overrides: Partial<Settings> = {}): Settings {
@@ -120,6 +124,10 @@ export function createSettings(overrides: Partial<Settings> = {}): Settings {
   }
   if (process.env.FEED_QUALITY_ENABLED !== undefined) {
     env.feedQualityEnabled = process.env.FEED_QUALITY_ENABLED !== "0";
+  }
+  if (process.env.VISITOR_COUNTING_ENABLED !== undefined) {
+    env.visitorCountingEnabled =
+      process.env.VISITOR_COUNTING_ENABLED !== "0";
   }
   return { ...DEFAULT_SETTINGS, ...env, ...overrides };
 }
