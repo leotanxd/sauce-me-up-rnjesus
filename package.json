@@ -24,11 +24,11 @@
     "private": true,
     "scripts": {
         "build": "npm run build:client && npm run build:server",
-        "build:client": "vite build && node --experimental-strip-types scripts/precompress.ts && node --experimental-strip-types scripts/build-sw.ts",
+        "build:client": "vite build --config config/vite.config.ts && node --experimental-strip-types scripts/precompress.ts && node --experimental-strip-types scripts/build-sw.ts",
         "build:server": "node --experimental-strip-types scripts/build-server.ts",
         "cli": "node dist/cli.mjs",
         "start": "node dist/server.mjs",
-        "typecheck": "tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p tsconfig.server.json"
+        "typecheck": "tsc --noEmit -p config/tsconfig.client.json && tsc --noEmit -p config/tsconfig.server.json"
     },
     "type": "module",
     "version": "0.1.0"
