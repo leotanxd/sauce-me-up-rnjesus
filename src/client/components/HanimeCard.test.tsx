@@ -124,3 +124,30 @@ describe("HanimeCard action buttons (thumb-zone rail)", () => {
     expect(onToggleDim).toHaveBeenCalledTimes(1)
   })
 })
+
+describe("HanimeCard title expansion", () => {
+  it("expands full title + tags upward: same width, height auto, no scroll", () => {
+    const long = {
+      ...item,
+      title: "One two three four five six seven eight nine ten",
+      tags: ["alpha", "beta"],
+    }
+    renderCard(true, long)
+    const toggle = screen.getByRole("button", { name: "One two three four …" })
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    fireEvent.click(toggle)
+    const panel = screen.getByRole("button", { name: "Collapse title" })
+    expect(panel.getAttribute("aria-expanded")).toBe("true")
+    expect(panel.className).toContain("w-full")
+    expect(panel.className).toContain("h-auto")
+    expect(panel.className).not.toContain("overflow-y-auto")
+    expect(panel.className).not.toContain("max-h-")
+    expect(panel.className).not.toContain("btn-uniform-height")
+    expect(screen.getByText(long.title)).not.toBeNull()
+    expect(screen.getByText("alpha")).not.toBeNull()
+    fireEvent.click(panel)
+    expect(
+      screen.getByRole("button", { name: "One two three four …" }),
+    ).not.toBeNull()
+  })
+})

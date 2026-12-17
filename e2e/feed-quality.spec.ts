@@ -19,20 +19,43 @@ interface FeedBody {
   similarTo?: { id: number };
 }
 
-async function stubFeed(page: Page): Promise<FeedBody[]> {
+const LONG_TITLE =
+  "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango";
+
+async function stubFeed(
+  page: Page,
+  longTitles = false,
+): Promise<FeedBody[]> {
   const bodies: FeedBody[] = [];
   let nextId = 1;
-  const item = (id: number) => ({
-    id,
-    title: `Sauce ${id}`,
-    url: `https://nhentai.net/g/${id}/`,
-    firstImageUrl: PIXEL,
-    pageCount: 5,
-  });
-  const cards = (fromSeq: number, count: number) =>
+  let lastSource = "nhentai";
+  const item = (id: number, source: string) =>
+    source === "hanime"
+      ? {
+          kind: "hanime",
+          source: "hanime",
+          id,
+          slug: `video-${id}`,
+          title: longTitles ? LONG_TITLE : `Video ${id}`,
+          url: `https://hanime.tv/videos/hentai/video-${id}`,
+          posterUrl: PIXEL,
+          coverUrl: PIXEL,
+          brand: "Stub Brand",
+          tags: ["alpha", "beta"],
+          views: 1234,
+          likes: 5,
+        }
+      : {
+          id,
+          title: longTitles ? LONG_TITLE : `Sauce ${id}`,
+          url: `https://nhentai.net/g/${id}/`,
+          firstImageUrl: PIXEL,
+          pageCount: 5,
+        };
+  const cards = (fromSeq: number, count: number, source = lastSource) =>
     Array.from({ length: count }, (_, i) => ({
       seq: fromSeq + i,
-      item: item(nextId++),
+      item: item(nextId++, source),
     }));
 
   await page.route("**/api/sauce/*/pages", async (route) => {
@@ -47,6 +70,7 @@ async function stubFeed(page: Page): Promise<FeedBody[]> {
     if (request.method() === "POST") {
       const body = request.postDataJSON() as FeedBody;
       bodies.push(body);
+      lastSource = body.source;
       const exhausted = body.filters?.includeTags?.includes("zzz") ?? false;
       await route.fulfill({
         status: 201,
@@ -241,4 +265,88 @@ test("nhentai source button shares center axis with heart and dim", async ({
       expect(Math.abs(center(source) - center(dim))).toBeLessThanOrEqual(1);
     }
   }
+});
+
+test("title expands upward, same width, no internal scroll (both sources)", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await stubFeed(page, true);
+  const measure = async () => {
+    const card = page.locator("article:not([aria-hidden])").first();
+    const condensed = card.getByRole("button", {
+      name: "Alpha bravo charlie delta …",
+    });
+    await expect(condensed).toBeVisible();
+    // Wait for scroll-snap / source-switch fade to settle so the
+    // before/after geometry is comparable.
+    let before = await condensed.boundingBox();
+    for (let i = 0; i < 20; i++) {
+      await page.waitForTimeout(150);
+      const next = await condensed.boundingBox();
+      if (
+        before &&
+        next &&
+        Math.abs(next.y - before.y) <= 0.5 &&
+        Math.abs(next.x - before.x) <= 0.5
+      ) {
+        before = next;
+        break;
+      }
+      before = next;
+    }
+    await condensed.click();
+    const panel = card.getByRole("button", { name: "Collapse title" });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByText(LONG_TITLE)).toBeVisible();
+    const after = await panel.boundingBox();
+    const scroll = await panel.evaluate((el) => ({
+      overflowY: getComputedStyle(el).overflowY,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    if (before && after) {
+      // Same box width, bottom edge fixed, top rises (upward).
+      expect(Math.abs(after.width - before.width)).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(after.y + after.height - (before.y + before.height)),
+      ).toBeLessThanOrEqual(1);
+      expect(after.y).toBeLessThan(before.y);
+      expect(after.height).toBeGreaterThan(before.height);
+    }
+    expect(scroll.overflowY).not.toBe("auto");
+    expect(scroll.overflowY).not.toBe("scroll");
+    expect(scroll.scrollHeight).toBeLessThanOrEqual(scroll.clientHeight + 1);
+    await panel.click();
+    await expect(condensed).toBeVisible();
+    return { before, after };
+  };
+
+  for (const width of [360, 320]) {
+    await page.setViewportSize({ width, height: 700 });
+    await gotoFeed(page);
+    const { before, after } = await measure();
+    console.log(
+      `nhentai ${width}px condensed=${JSON.stringify(before)} expanded=${JSON.stringify(after)}`,
+    );
+    if (width === 360) {
+      const card = page.locator("article:not([aria-hidden])").first();
+      await card
+        .getByRole("button", { name: "Alpha bravo charlie delta …" })
+        .click();
+      await page.screenshot({ path: "/tmp/title-expanded-360.png" });
+      await card.getByRole("button", { name: "Collapse title" }).click();
+    }
+  }
+
+  // Hanime: same expansion geometry.
+  await page.setViewportSize({ width: 360, height: 700 });
+  await page.getByRole("button", { name: /Source: nhentai/ }).click();
+  await page.getByRole("menuitemradio", { name: /hanime/ }).click();
+  const { before, after } = await measure();
+  console.log(
+    `hanime 360px condensed=${JSON.stringify(before)} expanded=${JSON.stringify(after)}`,
+  );
 });

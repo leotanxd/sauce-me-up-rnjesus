@@ -656,11 +656,11 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
           layer (z-[5]). */}
       <div className="ui-zoom absolute right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] z-20 flex flex-col items-end gap-4 [@media(max-height:560px)]:gap-2">
         {/* #number + title + page line block (chrome). The
-            expanded title panel grows upward in-flow from here —
-            its max-height caps keep its top below the ModeToggle:
-            the panel's bottom edge sits 276px above the card
-            bottom (212px compressed), and the caps reserve a
-            further 84px. */}
+            expanded title box grows upward in-flow from here
+            (Leo): same width as the condensed box, height auto
+            with NO internal scrolling — the bottom-anchored
+            column keeps the box's bottom edge (and everything
+            below it) fixed while its top rises. */}
         <div className={`flex w-44 flex-col items-end gap-4 [@media(max-height:560px)]:gap-2 ${chromeClass}`}>
           <span className="text-sm text-neutral-400 [text-shadow:_0_1px_3px_rgb(0_0_0_/_0.9)]">#{sauce.id}</span>
           {condensable && titleExpanded ? (
@@ -669,7 +669,7 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
               aria-expanded={true}
               aria-label="Collapse title"
               onClick={() => setTitleExpanded(false)}
-              className="block w-full btn-uniform-height max-h-[calc(100dvh-360px)] [@media(max-height:560px)]:max-h-[calc(100dvh-296px)] overflow-y-auto rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
+              className="block w-full h-auto min-h-[var(--btn-size)] overflow-visible rounded-xl border border-white/15 bg-black/85 backdrop-blur p-3 text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ember"
             >
               <span className="text-base font-medium leading-snug break-words">{sauce.title}</span>
             </button>

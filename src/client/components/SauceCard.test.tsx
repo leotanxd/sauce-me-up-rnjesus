@@ -70,8 +70,14 @@ describe("SauceCard titles (all widths)", () => {
     fireEvent.click(toggle)
     const panel = screen.getByRole("button", { name: "Collapse title" })
     expect(panel.getAttribute("aria-expanded")).toBe("true")
-    expect(panel.className).toContain("max-h-[calc(100dvh-360px)]")
-    expect(panel.className).toContain("overflow-y-auto")
+    // Leo: expanded box keeps the condensed width (w-full of
+    // the w-44 block), grows upward with height auto, and has
+    // NO internal scrolling / height cap.
+    expect(panel.className).toContain("w-full")
+    expect(panel.className).toContain("h-auto")
+    expect(panel.className).not.toContain("overflow-y-auto")
+    expect(panel.className).not.toContain("max-h-")
+    expect(panel.className).not.toContain("btn-uniform-height")
     expect(screen.getByText(longTitle.title)).not.toBeNull()
 
     fireEvent.click(panel)
