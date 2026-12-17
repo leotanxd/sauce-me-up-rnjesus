@@ -7,8 +7,6 @@ WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . ./
-# Staging branch only: binary loading assets live at web/public/ on this
-# branch (text-only push tooling cannot move them to public/).
 RUN mkdir -p public && cp web/public/loading-girl-v1.mp4 web/public/loading-girl-poster.jpg public/
 RUN npm run typecheck && npm run build && npm prune --omit=dev
 
@@ -16,6 +14,8 @@ FROM node:24-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1
 WORKDIR /app
 ENV NODE_ENV=production
 ENV FRONTEND_DIST=/app/dist/client
+# sharp/libvips: limit glibc malloc arenas to curb fragmentation RSS.
+ENV MALLOC_ARENA_MAX=2
 COPY --from=build /build/package.json ./package.json
 COPY --from=build /build/node_modules ./node_modules
 COPY --from=build /build/dist ./dist

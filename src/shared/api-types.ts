@@ -16,6 +16,10 @@ export interface Sauce {
   /** Small cover thumbnail for the blurred state (additive, optional
    * for backward compatibility); null/absent = use firstImageUrl. */
   thumbnailUrl?: string | null;
+  /** Signed/derived image variants (additive, optional; minted by
+   * the image-variant layer, absent until then). */
+  blurUrl?: string;
+  cardUrl?: string;
   /** Total pages when verified; null = unknown until pages are fetched. */
   pageCount: number | null;
 }
@@ -38,6 +42,9 @@ export interface HanimeItem {
   tags: string[];
   views: number | null;
   likes: number | null;
+  /** Signed/derived image variants (additive, optional). */
+  blurUrl?: string;
+  cardUrl?: string;
 }
 
 export type FeedItem = SauceOut | HanimeItem;
@@ -49,6 +56,33 @@ export function isHanimeItem(item: FeedItem): item is HanimeItem {
 export interface BatchOut {
   items: FeedItem[];
   errors: number;
+}
+
+/** Feed sessions (additive): one server-side queue per
+ * (source, mode); seq is a transport cursor, never rendered. */
+export type FeedState = "ready" | "waiting" | "exhausted";
+
+export interface FeedCard {
+  seq: number;
+  item: FeedItem;
+}
+
+export interface FeedCreateOut {
+  feedId: string;
+  source: FeedSource;
+  mode: FeedMode;
+  cards: FeedCard[];
+  nextCursor: number;
+  state: FeedState;
+  expiresInSeconds: number;
+}
+
+export interface FeedPageOut {
+  cards: FeedCard[];
+  nextCursor: number;
+  state: FeedState;
+  expiresInSeconds: number;
+  retryAfterSeconds?: number;
 }
 
 export interface PagesOut {

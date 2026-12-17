@@ -64,6 +64,9 @@ body {
    scroll Slice C: 28→20px desktop, 20→14px small screens). */
 .sauce-img { transition: filter 300ms ease, transform 300ms ease; }
 .sauce-img.is-blurred { filter: blur(20px); transform: scale(1.12); }
+/* Pre-blurred variant (blurUrl): already obscured server-side, so
+   no CSS filter raster; the slight scale hides edge bleed. */
+.sauce-img.is-blurred-pre { filter: none; transform: scale(1.05); }
 .sauce-img.is-clear { filter: blur(0); transform: scale(1); }
 @media (max-width: 639px) {
   .sauce-img.is-blurred { filter: blur(14px); transform: scale(1.1); }

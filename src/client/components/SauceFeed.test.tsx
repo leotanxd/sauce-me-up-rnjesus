@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { Sauce } from "../../shared/api-types"
+import type { FeedItem, Sauce } from "../../shared/api-types"
 
 vi.mock("../lib/api", () => {
   // A faithful ApiError stand-in (see useSauceFeed.test.tsx): the
@@ -19,8 +19,8 @@ vi.mock("../lib/api", () => {
   }
   return {
     ApiError,
-    fetchNextSauce: vi.fn(),
-    fetchSauceBatch: vi.fn(),
+    fetchFeedFirst: vi.fn(),
+    fetchFeedBatch: vi.fn(),
     fetchSaucePages: vi.fn(),
   }
 })
@@ -31,12 +31,13 @@ vi.mock("../lib/waitForImage", () => ({
   waitForImage: vi.fn(() => Promise.resolve()),
 }))
 
-import { ApiError, fetchNextSauce, fetchSauceBatch, fetchSaucePages } from "../lib/api"
+import { ApiError, fetchFeedBatch, fetchFeedFirst, fetchSaucePages } from "../lib/api"
+import type { FeedBatchResult, FeedFirstResult } from "../lib/api"
 import { waitForImage } from "../lib/waitForImage"
 import SauceFeed from "./SauceFeed"
 
-const mockNext = vi.mocked(fetchNextSauce)
-const mockBatch = vi.mocked(fetchSauceBatch)
+const mockNext = vi.mocked(fetchFeedFirst)
+const mockBatch = vi.mocked(fetchFeedBatch)
 const mockPages = vi.mocked(fetchSaucePages)
 const mockWaitForImage = vi.mocked(waitForImage)
 
@@ -46,6 +47,15 @@ const sauce = (id: number): Sauce => ({
   url: `https://nhentai.net/g/${id}/`,
   firstImageUrl: `https://img.example/${id}.jpg`,
   pageCount: 5,
+})
+
+const first = (id: number): FeedFirstResult => ({
+  kind: "item",
+  item: sauce(id),
+})
+const batchOf = (items: FeedItem[]): FeedBatchResult => ({
+  items,
+  state: "ready",
 })
 
 const PAGES = [1, 2, 3, 4, 5].map((n) => `https://img.example/p${n}.jpg`)
@@ -68,7 +78,7 @@ function deferred<T>() {
 }
 
 /**
- * The settled feed, component view: first card from /next, then
+ * The settled feed, component view: first card from a single, then
  * one batch fills the deep buffer (5 items); windowing mounts
  * active ±2, so a healthy feed at the top mounts THREE cards
  * (three "Dim: OFF" buttons) — the steady state every count in
@@ -76,9 +86,9 @@ function deferred<T>() {
  */
 function mockSettledFeed() {
   let id = 1
-  mockNext.mockImplementation(async () => sauce(id++))
-  mockBatch.mockImplementation(async (n = 5) =>
-    Array.from({ length: n }, () => sauce(id++)),
+  mockNext.mockImplementation(async () => first(id++))
+  mockBatch.mockImplementation(async ({ n }) =>
+    batchOf(Array.from({ length: n }, () => sauce(id++))),
   )
 }
 
@@ -198,8 +208,8 @@ describe("SauceFeed card chrome", () => {
 
 describe("SauceFeed prefetch placeholder", () => {
   it("shows an inline placeholder card — never the old full-screen overlay — while the buffer fill is pending", async () => {
-    const fill = deferred<Sauce[]>()
-    mockNext.mockResolvedValueOnce(sauce(1))
+    const fill = deferred<FeedBatchResult>()
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch.mockReturnValueOnce(fill.promise)
     render(<SauceFeed />)
     await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
@@ -214,8 +224,8 @@ describe("SauceFeed prefetch placeholder", () => {
   })
 
   it("shows the static busy label on the placeholder during a 503 wait, with no error pill", async () => {
-    mockNext.mockResolvedValueOnce(sauce(1))
-    mockBatch.mockRejectedValueOnce(new ApiError(503, "/api/sauce/batch", 30))
+    mockNext.mockResolvedValueOnce(first(1))
+    mockBatch.mockRejectedValueOnce(new ApiError(503, "/api/feed", 30))
     render(<SauceFeed />)
     await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
 
@@ -235,15 +245,15 @@ describe("SauceFeed prefetch placeholder", () => {
   })
 
   it("replaces the placeholder with real cards when the fill lands", async () => {
-    const fill = deferred<Sauce[]>()
-    mockNext.mockResolvedValueOnce(sauce(1))
+    const fill = deferred<FeedBatchResult>()
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch.mockReturnValueOnce(fill.promise)
     render(<SauceFeed />)
     await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1))
     await waitFor(() => expect(screen.getByText("Loading next sauce…")).toBeTruthy())
 
     await act(async () => {
-      fill.resolve([sauce(2), sauce(3), sauce(4), sauce(5)])
+      fill.resolve(batchOf([sauce(2), sauce(3), sauce(4), sauce(5)]))
     })
     // Buffered cards mount (window ±2) and the placeholder is gone.
     await waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(3))
@@ -270,16 +280,24 @@ describe("SauceFeed mode-switch fade", () => {
       vi.advanceTimersByTime(100)
     })
     expect(document.querySelectorAll(CARD_SELECTOR).length).toBeGreaterThan(0)
-    expect(mockNext).toHaveBeenCalledWith("popular", expect.any(AbortSignal), "nhentai")
-    const popularCalls = mockNext.mock.calls.filter(([mode]) => mode === "popular").length
+    expect(mockNext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "popular",
+        source: "nhentai",
+        signal: expect.any(AbortSignal),
+      }),
+    )
+    const popularCalls = mockNext.mock.calls.filter(
+      ([args]) => args.mode === "popular",
+    ).length
 
     // The fade elapses: the switch lands and consumes the
-    // prefetch — no second popular /next.
+    // prefetch — no second popular single.
     await act(async () => {
       vi.advanceTimersByTime(100)
     })
     expect(
-      mockNext.mock.calls.filter(([mode]) => mode === "popular"),
+      mockNext.mock.calls.filter(([args]) => args.mode === "popular"),
     ).toHaveLength(popularCalls)
   })
 
@@ -301,9 +319,11 @@ describe("SauceFeed mode-switch fade", () => {
     // The popular prefetch that started with the fade was aborted
     // by the cancel click.
     expect(dimOffButtons()).toHaveLength(3)
-    const popularCall = mockNext.mock.calls.find(([mode]) => mode === "popular")
+    const popularCall = mockNext.mock.calls.find(
+      ([args]) => args.mode === "popular",
+    )
     expect(popularCall).toBeTruthy()
-    expect((popularCall?.[1] as AbortSignal).aborted).toBe(true)
+    expect((popularCall?.[0].signal as AbortSignal).aborted).toBe(true)
   })
 })
 

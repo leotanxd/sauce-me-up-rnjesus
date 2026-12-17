@@ -99,7 +99,20 @@ describe("HTTP API contract", () => {
     });
     expect(preflight.status).toBe(200);
     expect(await preflight.text()).toBe("OK");
-    expect(preflight.headers.get("access-control-allow-methods")).toBe("GET");
+    expect(preflight.headers.get("access-control-allow-methods")).toBe(
+      "GET, POST, DELETE",
+    );
+    // Feed sessions need POST (create) + DELETE cross-origin too.
+    for (const method of ["POST", "DELETE"]) {
+      const feedPreflight = await fetch(`${base}/api/feed`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "http://localhost:5173",
+          "Access-Control-Request-Method": method,
+        },
+      });
+      expect(feedPreflight.status, method).toBe(200);
+    }
     expect(preflight.headers.get("access-control-allow-headers")).toBe("x-test");
 
     const disallowed = await fetch(`${base}/api/health`, {

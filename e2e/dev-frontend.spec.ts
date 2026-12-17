@@ -103,10 +103,10 @@ test("vite dev frontend renders a card against the typescript stub", async ({
     const nextFailures: string[] = [];
     const pageErrors: string[] = [];
     page.on("response", (res) => {
-      if (res.url().includes("/api/sauce/next")) nextResponses.push(res.status());
+      if (/\/api\/(sauce\/next|feed)/.test(res.url())) nextResponses.push(res.status());
     });
     page.on("requestfailed", (req) => {
-      if (req.url().includes("/api/sauce/next")) {
+      if (/\/api\/(sauce\/next|feed)/.test(req.url())) {
         nextFailures.push(req.failure()?.errorText ?? "failed");
       }
     });
@@ -120,7 +120,7 @@ test("vite dev frontend renders a card against the typescript stub", async ({
 
     // The StrictMode deadlock signature was a sole aborted request
     // with no successful replacement.
-    expect(nextResponses).toContain(200);
+    expect(nextResponses.some((c) => c === 200 || c === 201)).toBe(true);
     expect(pageErrors).toEqual([]);
   } finally {
     stop(vite);

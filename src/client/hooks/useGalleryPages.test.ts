@@ -7,6 +7,8 @@ import { IntersectionObserverStub } from "../test/setup"
 vi.mock("../lib/api", () => ({
   fetchNextSauce: vi.fn(),
   fetchSauceBatch: vi.fn(),
+  fetchFeedFirst: vi.fn(),
+  fetchFeedBatch: vi.fn(),
   fetchSaucePages: vi.fn(),
 }))
 

@@ -21,7 +21,9 @@ await build({
   platform: "node",
   format: "esm",
   target: "node24",
-  external: ["undici"],
+  // sharp loads native libvips files at runtime; keep it external so
+  // it resolves from node_modules (copied into the runtime image).
+  external: ["undici", "sharp"],
   sourcemap: false,
   logLevel: "info",
 });

@@ -52,6 +52,10 @@ export interface GallerySummary {
   englishTitle: string | null;
   thumbnailPath: string | null;
   coverPath: string | null;
+  /** Search payload media_id (catalogue index keeps it; enables a
+   * page-1 path guess if ever needed). Optional for constructors
+   * that predate the index. */
+  mediaId?: string | null;
 }
 
 export function gallerySummaryFromSearchItem(raw: unknown): GallerySummary | null {
@@ -64,6 +68,12 @@ export function gallerySummaryFromSearchItem(raw: unknown): GallerySummary | nul
     englishTitle: typeof title === "string" && title ? title : null,
     thumbnailPath: mediaPath(raw.thumbnail),
     coverPath: mediaPath(raw.cover),
+    mediaId:
+      typeof raw.media_id === "string" && raw.media_id
+        ? raw.media_id
+        : typeof raw.media_id === "number" && Number.isFinite(raw.media_id)
+          ? String(Math.trunc(raw.media_id))
+          : null,
   };
 }
 

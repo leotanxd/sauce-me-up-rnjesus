@@ -1,4 +1,11 @@
-import type { FeedItem, FeedMode, FeedSource } from "../../shared/api-types"
+import type {
+  FeedCreateOut,
+  FeedItem,
+  FeedMode,
+  FeedPageOut,
+  FeedSource,
+  FeedState,
+} from "../../shared/api-types"
 import {
   BATCH_SIZE,
   COLD_START_TIMEOUT_MS,
@@ -155,10 +162,20 @@ function retryAfterSeconds(res: Response): number | undefined {
  * settles with the last attempt's outcome, exactly as if the
  * attempts had run out.
  */
+interface ApiFetchOptions {
+  method?: string
+  body?: unknown
+  /** False = single attempt (feed-session create: a 503/404 means
+   * "fall back to legacy now", not "wait out Retry-After here" —
+   * the legacy call applies its own retry policy). */
+  retry?: boolean
+}
+
 async function apiFetch(
   path: string,
   params?: QueryParams,
   outer?: AbortSignal,
+  options?: ApiFetchOptions,
 ): Promise<Response> {
   const qs = new URLSearchParams()
   for (const [key, value] of Object.entries(params ?? {})) {
@@ -181,9 +198,25 @@ async function apiFetch(
     )
     let delay: number
     try {
-      const res = await fetch(url, { signal })
+      const res = await fetch(url, {
+        signal,
+        method: options?.method,
+        headers:
+          options?.body !== undefined
+            ? { "Content-Type": "application/json" }
+            : undefined,
+        body:
+          options?.body !== undefined
+            ? JSON.stringify(options.body)
+            : undefined,
+      })
       if (res.ok) hasHadSuccess = true
-      if (res.ok || !RETRYABLE_STATUSES.has(res.status) || attempt >= RETRY_DELAYS_MS.length) {
+      if (
+        res.ok ||
+        options?.retry === false ||
+        !RETRYABLE_STATUSES.has(res.status) ||
+        attempt >= RETRY_DELAYS_MS.length
+      ) {
         return res
       }
       lastResponse = res
@@ -192,7 +225,12 @@ async function apiFetch(
     } catch (error) {
       // Our own timeout or the caller's abort: do not retry. Network
       // errors (TypeError) get the same backoff as retryable statuses.
-      if (signal.aborted || !(error instanceof TypeError) || attempt >= RETRY_DELAYS_MS.length) {
+      if (
+        signal.aborted ||
+        options?.retry === false ||
+        !(error instanceof TypeError) ||
+        attempt >= RETRY_DELAYS_MS.length
+      ) {
         throw error
       }
       lastResponse = undefined
@@ -276,6 +314,333 @@ export async function fetchSauceBatch(
     if (DEMO_ENABLED) {
       const { demoSauce: next } = await import("./demo")
       return Array.from({ length: n }, () => next())
+    }
+    throw error
+  }
+}
+
+// ---- Feed sessions -------------------------------------------------
+//
+// One server-side queue per (source, mode) channel
+// (research-core-feed-sessions §4-5): POST /api/feed creates a
+// session seeded with the client's seen IDs and returns the first
+// page; GET /api/feed/:id/cards pages it idempotently by cursor.
+// The feedId + cursor persist per channel in sessionStorage
+// (survives reload, dies with the tab, isolates tabs).
+//
+// Recovery rules, per contract:
+// - 410 feed_session_expired on a page read (server sleep/restart,
+//   TTL, eviction): recreate ONCE, seeded with seen + current item
+//   IDs; the caller keeps its items/position and appends the new
+//   session's cards. A second failure surfaces as a normal error.
+// - POST 503/404 (kill switch, or an old server with no session
+//   routes): fall back to the legacy /next + /batch routes for the
+//   rest of this page load.
+// - A network failure on create falls back for that call only
+//   (the legacy call retries with its own policy; the next refill
+//   may find sessions working again). Aborts never fall back.
+
+export type FeedFirstResult =
+  | { kind: "item"; item: FeedItem }
+  | { kind: "waiting"; seconds: number }
+  | { kind: "exhausted" }
+
+export interface FeedBatchResult {
+  items: FeedItem[]
+  state: FeedState
+  retryAfterSeconds?: number
+}
+
+export interface FeedFetchArgs {
+  source: FeedSource
+  mode: FeedMode
+  /** Seen + current IDs, for seeding a (re)created session. */
+  excludeIds: number[]
+  signal?: AbortSignal
+}
+
+const FEED_SESSION_KEY_PREFIX = "sauce-feed-session:"
+const DEFAULT_FEED_WAIT_SECONDS = 3
+
+/** Kill switch / old server seen this page load: legacy only. */
+let feedSessionsDisabled = false
+
+/** Test hook: forget the page-load legacy fallback. */
+export function resetFeedSessionsForTests(): void {
+  feedSessionsDisabled = false
+}
+
+interface StoredFeedSession {
+  feedId: string
+  nextCursor: number
+}
+
+function sessionKey(source: FeedSource, mode: FeedMode): string {
+  return `${FEED_SESSION_KEY_PREFIX}${source}:${mode}`
+}
+
+function loadStoredSession(
+  source: FeedSource,
+  mode: FeedMode,
+): StoredFeedSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(sessionKey(source, mode))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<StoredFeedSession>
+    if (
+      typeof parsed.feedId !== "string" ||
+      parsed.feedId.length === 0 ||
+      parsed.feedId.length > 200 ||
+      typeof parsed.nextCursor !== "number" ||
+      !Number.isInteger(parsed.nextCursor) ||
+      parsed.nextCursor < 0
+    ) {
+      return null
+    }
+    return { feedId: parsed.feedId, nextCursor: parsed.nextCursor }
+  } catch {
+    return null
+  }
+}
+
+function storeSession(
+  source: FeedSource,
+  mode: FeedMode,
+  session: StoredFeedSession,
+): void {
+  try {
+    window.sessionStorage.setItem(
+      sessionKey(source, mode),
+      JSON.stringify(session),
+    )
+  } catch {
+    // Non-fatal: the session still works for this page load via
+    // the next create; only reload-resume is lost.
+  }
+}
+
+function clearStoredSession(source: FeedSource, mode: FeedMode): void {
+  try {
+    window.sessionStorage.removeItem(sessionKey(source, mode))
+  } catch {
+    // Non-fatal, as above.
+  }
+}
+
+/** Internal signal: sessions unavailable, use legacy routes. */
+class FeedSessionsUnavailable extends Error {}
+/** Internal signal: stored session expired; recreate once. */
+class FeedSessionExpired extends Error {}
+
+function isAbort(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "AbortError"
+  )
+}
+
+async function readJsonSafe(res: Response): Promise<unknown> {
+  try {
+    return await res.json()
+  } catch {
+    return null
+  }
+}
+
+/** Validate a create/page payload into items + state, or throw. */
+function parseFeedPage(
+  data: unknown,
+  path: string,
+): { items: FeedItem[]; nextCursor: number; state: FeedState; retryAfterSeconds?: number } {
+  const page = data as Partial<FeedPageOut> | null
+  if (
+    !page ||
+    !Array.isArray(page.cards) ||
+    typeof page.nextCursor !== "number" ||
+    (page.state !== "ready" &&
+      page.state !== "waiting" &&
+      page.state !== "exhausted")
+  ) {
+    throw new ApiError(502, path)
+  }
+  const items: FeedItem[] = []
+  for (const card of page.cards) {
+    const item = (card as { item?: FeedItem })?.item
+    if (item && typeof item.id === "number") items.push(item)
+  }
+  return {
+    items,
+    nextCursor: page.nextCursor,
+    state: page.state,
+    retryAfterSeconds:
+      typeof page.retryAfterSeconds === "number"
+        ? page.retryAfterSeconds
+        : undefined,
+  }
+}
+
+async function createFeedSession(
+  args: FeedFetchArgs,
+  n: number,
+): Promise<FeedBatchResult> {
+  let res: Response
+  try {
+    res = await apiFetch("/api/feed", undefined, args.signal, {
+      method: "POST",
+      body: {
+        source: args.source,
+        mode: args.mode,
+        n,
+        excludeIds: args.excludeIds,
+      },
+      retry: false,
+    })
+  } catch (error) {
+    if (isAbort(error)) throw error
+    if (error instanceof TypeError) {
+      // Network failure on create: legacy for this call (its own
+      // retries/demo fallback apply); sessions stay enabled.
+      throw new FeedSessionsUnavailable()
+    }
+    throw error
+  }
+  if (res.status === 503 || res.status === 404) {
+    feedSessionsDisabled = true
+    throw new FeedSessionsUnavailable()
+  }
+  if (!res.ok) {
+    throw new ApiError(res.status, "/api/feed", retryAfterSeconds(res))
+  }
+  const data = (await readJsonSafe(res)) as Partial<FeedCreateOut> | null
+  const page = parseFeedPage(data, "/api/feed")
+  if (typeof data?.feedId !== "string" || data.feedId.length === 0) {
+    throw new ApiError(502, "/api/feed")
+  }
+  if (page.state === "exhausted") {
+    // Retry must create a fresh session, not re-page a drained one.
+    clearStoredSession(args.source, args.mode)
+  } else {
+    storeSession(args.source, args.mode, {
+      feedId: data.feedId,
+      nextCursor: page.nextCursor,
+    })
+  }
+  return {
+    items: page.items,
+    state: page.state,
+    retryAfterSeconds: page.retryAfterSeconds,
+  }
+}
+
+async function pageFeedSession(
+  args: FeedFetchArgs,
+  session: StoredFeedSession,
+  n: number,
+): Promise<FeedBatchResult> {
+  const path = `/api/feed/${encodeURIComponent(session.feedId)}/cards`
+  // after = last seq the client holds = nextCursor - 1.
+  const res = await apiFetch(
+    path,
+    { after: session.nextCursor - 1, n },
+    args.signal,
+  )
+  if (res.status === 410) {
+    const body = (await readJsonSafe(res)) as { code?: unknown } | null
+    if (body && body.code !== undefined && body.code !== "feed_session_expired") {
+      throw new ApiError(410, path)
+    }
+    clearStoredSession(args.source, args.mode)
+    throw new FeedSessionExpired()
+  }
+  if (!res.ok) throw new ApiError(res.status, path, retryAfterSeconds(res))
+  const page = parseFeedPage(await readJsonSafe(res), path)
+  if (page.state === "exhausted") {
+    clearStoredSession(args.source, args.mode)
+  } else {
+    storeSession(args.source, args.mode, {
+      feedId: session.feedId,
+      nextCursor: page.nextCursor,
+    })
+  }
+  return {
+    items: page.items,
+    state: page.state,
+    retryAfterSeconds: page.retryAfterSeconds,
+  }
+}
+
+/**
+ * One session page of `n` cards for the channel: page the stored
+ * session when there is one, create otherwise, recreate once on
+ * 410. Throws FeedSessionsUnavailable when the caller should use
+ * the legacy routes instead.
+ */
+async function fetchFeedPage(
+  args: FeedFetchArgs,
+  n: number,
+): Promise<FeedBatchResult> {
+  if (feedSessionsDisabled) throw new FeedSessionsUnavailable()
+  const stored = loadStoredSession(args.source, args.mode)
+  if (!stored) return createFeedSession(args, n)
+  try {
+    return await pageFeedSession(args, stored, n)
+  } catch (error) {
+    if (!(error instanceof FeedSessionExpired)) throw error
+    // Recreate once, seeded with seen + current IDs (excludeIds);
+    // items/position stay with the caller. If the recreate itself
+    // hits the kill switch, FeedSessionsUnavailable propagates to
+    // the legacy fallback; any other failure is a normal error —
+    // no recreate loop.
+    return createFeedSession(args, n)
+  }
+}
+
+/**
+ * The first card of a feed: a session page of 1 (first paint never
+ * waits for a whole buffer fill), or the legacy /next single when
+ * sessions are unavailable. An empty waiting/exhausted page maps
+ * to the matching result kind instead of throwing.
+ */
+export async function fetchFeedFirst(
+  args: FeedFetchArgs,
+): Promise<FeedFirstResult> {
+  try {
+    const page = await fetchFeedPage(args, 1)
+    if (page.items.length > 0) return { kind: "item", item: page.items[0] }
+    if (page.state === "exhausted") return { kind: "exhausted" }
+    return {
+      kind: "waiting",
+      seconds: page.retryAfterSeconds ?? DEFAULT_FEED_WAIT_SECONDS,
+    }
+  } catch (error) {
+    if (error instanceof FeedSessionsUnavailable) {
+      const item = await fetchNextSauce(args.mode, args.signal, args.source)
+      return { kind: "item", item }
+    }
+    throw error
+  }
+}
+
+/**
+ * A refill page of `n` cards, or the legacy /batch when sessions
+ * are unavailable. Waiting/exhausted ride in the result state —
+ * partial cards still append before the terminal hold applies.
+ */
+export async function fetchFeedBatch(
+  args: FeedFetchArgs & { n: number },
+): Promise<FeedBatchResult> {
+  try {
+    return await fetchFeedPage(args, args.n)
+  } catch (error) {
+    if (error instanceof FeedSessionsUnavailable) {
+      const items = await fetchSauceBatch(
+        args.n,
+        args.mode,
+        args.signal,
+        args.source,
+      )
+      return { items, state: "ready" }
     }
     throw error
   }

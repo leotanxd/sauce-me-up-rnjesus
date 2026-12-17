@@ -2,6 +2,11 @@
  * synchronous check-and-reserve atomic provided callers do not await
  * between the check and the reservation. */
 
+import type {
+  FeedItem,
+  FeedMode,
+  FeedSource,
+} from "../shared/api-types.js";
 import type { GalleryDetail } from "./upstream/models.js";
 
 export type Clock = () => number; // monotonic seconds
@@ -96,5 +101,138 @@ export class DetailCache {
     // delete+set also refreshes iteration order on re-put.
     this.#entries.delete(galleryId);
     this.#entries.set(galleryId, { storedAt: this.#clock(), detail });
+  }
+}
+
+/** Feed session store (core slice 2). Sessions are anonymous,
+ * in-memory and disposable: Render sleep wipes them and the client
+ * recreates seeded with its persisted seen list. Only the SHA-256
+ * of the bearer token is stored (as the map key). Expiry/eviction
+ * is lazy (checked on create + access) — no timers. */
+
+export interface QueuedFeedCard {
+  seq: number;
+  item: FeedItem;
+}
+
+export interface FeedRefillError {
+  status: number;
+  retryAfterSeconds: number;
+  at: number; // monotonic seconds
+}
+
+export interface FeedSession {
+  idHash: string;
+  source: FeedSource;
+  mode: FeedMode;
+  createdAt: number;
+  lastAccessAt: number;
+  expiresAt: number; // sliding idle deadline
+  absoluteExpiresAt: number;
+  nextSeq: number;
+  queue: QueuedFeedCard[]; // ready window, ascending seq
+  delivered: QueuedFeedCard[]; // ring for idempotent re-read
+  seen: Set<number>; // every ID ever enqueued (+ excludeIds seed)
+  refill: Promise<void> | null; // single-flight background refill
+  refillError: FeedRefillError | null;
+  exhausted: boolean;
+  zeroNewChunks: number;
+}
+
+export interface FeedSessionStoreOptions {
+  maxSessions?: number;
+  idleTtlSeconds?: number;
+  absoluteTtlSeconds?: number;
+  clock?: Clock;
+  onEvict?: () => void;
+  onExpire?: () => void;
+}
+
+export class FeedSessionStore {
+  readonly #maxSessions: number;
+  readonly #idleTtlSeconds: number;
+  readonly #absoluteTtlSeconds: number;
+  readonly #clock: Clock;
+  readonly #onEvict: () => void;
+  readonly #onExpire: () => void;
+  /** Insertion order = LRU order (touch re-inserts). */
+  #sessions = new Map<string, FeedSession>();
+
+  constructor(options: FeedSessionStoreOptions = {}) {
+    this.#maxSessions = Math.max(1, options.maxSessions ?? 256);
+    this.#idleTtlSeconds = options.idleTtlSeconds ?? 1800;
+    this.#absoluteTtlSeconds = options.absoluteTtlSeconds ?? 21_600;
+    this.#clock = options.clock ?? monotonicSeconds;
+    this.#onEvict = options.onEvict ?? (() => {});
+    this.#onExpire = options.onExpire ?? (() => {});
+  }
+
+  get size(): number {
+    return this.#sessions.size;
+  }
+
+  get idleTtlSeconds(): number {
+    return this.#idleTtlSeconds;
+  }
+
+  get absoluteTtlSeconds(): number {
+    return this.#absoluteTtlSeconds;
+  }
+
+  now(): number {
+    return this.#clock();
+  }
+
+  /** Insert a session, sweeping expired ones and LRU-evicting the
+   * oldest live sessions beyond the cap. */
+  add(session: FeedSession): void {
+    this.sweep();
+    this.#sessions.delete(session.idHash);
+    this.#sessions.set(session.idHash, session);
+    while (this.#sessions.size > this.#maxSessions) {
+      const oldest = this.#sessions.keys().next().value as string;
+      if (oldest === session.idHash) break;
+      this.#sessions.delete(oldest);
+      this.#onEvict();
+    }
+  }
+
+  /** Lookup with lazy expiry; a live hit slides the idle deadline
+   * (never past the absolute cap) and refreshes LRU position. */
+  get(idHash: string): FeedSession | null {
+    const session = this.#sessions.get(idHash);
+    if (!session) return null;
+    if (this.#isExpired(session)) {
+      this.#sessions.delete(idHash);
+      this.#onExpire();
+      return null;
+    }
+    const now = this.#clock();
+    session.lastAccessAt = now;
+    session.expiresAt = Math.min(
+      now + this.#idleTtlSeconds,
+      session.absoluteExpiresAt,
+    );
+    this.#sessions.delete(idHash);
+    this.#sessions.set(idHash, session);
+    return session;
+  }
+
+  delete(idHash: string): boolean {
+    return this.#sessions.delete(idHash);
+  }
+
+  sweep(): void {
+    for (const [idHash, session] of this.#sessions) {
+      if (this.#isExpired(session)) {
+        this.#sessions.delete(idHash);
+        this.#onExpire();
+      }
+    }
+  }
+
+  #isExpired(session: FeedSession): boolean {
+    const now = this.#clock();
+    return now >= session.expiresAt || now >= session.absoluteExpiresAt;
   }
 }

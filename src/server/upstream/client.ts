@@ -5,6 +5,7 @@ import { MediaUrlBuilder } from "./cdn.js";
 import { JsonHttpClient } from "./http-client.js";
 import { GalleryDetail, type GallerySummary } from "./models.js";
 import { SearchPool } from "./pools.js";
+import type { CatalogueIndex } from "./catalogue-index.js";
 
 export const GALLERY_DETAIL_URL_TEMPLATE =
   "https://nhentai.net/api/v2/galleries/{gallery_id}";
@@ -34,17 +35,24 @@ export class NhentaiClient implements UpstreamClient {
   readonly #http: JsonHttpClient;
   readonly #media: MediaUrlBuilder;
   readonly #pool: SearchPool;
+  readonly #catalogue: CatalogueIndex | null;
 
   constructor(
     options: {
       http?: JsonHttpClient;
       media?: MediaUrlBuilder;
       pool?: SearchPool;
+      catalogue?: CatalogueIndex | null;
     } = {},
   ) {
     this.#http = options.http ?? new JsonHttpClient();
     this.#media = options.media ?? new MediaUrlBuilder(this.#http);
     this.#pool = options.pool ?? new SearchPool(this.#http);
+    this.#catalogue = options.catalogue ?? null;
+  }
+
+  get catalogue(): CatalogueIndex | null {
+    return this.#catalogue;
   }
 
   getRandomEnglishGallery(
@@ -71,8 +79,14 @@ export class NhentaiClient implements UpstreamClient {
         if (firstError === null) firstError = error;
       }
     };
-    for (const mode of ["random", "popular"] as const) {
-      await attempt(() => this.#pool.next(mode, deadline));
+    if (this.#catalogue?.enabled) {
+      // Boot seed: page 1 per mode into the sampled index (same
+      // cost as the legacy pool warm-up); sampler builds from there.
+      await attempt(() => this.#catalogue!.warmUp(deadline));
+    } else {
+      for (const mode of ["random", "popular"] as const) {
+        await attempt(() => this.#pool.next(mode, deadline));
+      }
     }
     await attempt(() => this.#media.fetchConfig(deadline));
     if (firstError !== null) throw firstError;
@@ -110,6 +124,7 @@ export class NhentaiClient implements UpstreamClient {
   }
 
   async close(): Promise<void> {
+    this.#catalogue?.close();
     await this.#http.close();
   }
 }

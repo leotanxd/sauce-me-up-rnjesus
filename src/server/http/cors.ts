@@ -29,7 +29,7 @@ export function handleCorsPreflight(
     "Vary",
     "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network",
   );
-  res.setHeader("Access-Control-Allow-Methods", "GET");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE");
   res.setHeader("Access-Control-Max-Age", "600");
   const originAllowed = allowedOrigins.includes(origin);
   if (originAllowed) {
@@ -38,7 +38,7 @@ export function handleCorsPreflight(
 
   let failure: string | null = null;
   if (!originAllowed) failure = "Disallowed CORS origin";
-  else if (requestMethod !== "GET") failure = "Disallowed CORS method";
+  else if (!["GET", "POST", "DELETE"].includes(requestMethod)) failure = "Disallowed CORS method";
   else if (req.headers["access-control-request-private-network"] === "true") {
     failure = "Disallowed CORS private-network";
   }

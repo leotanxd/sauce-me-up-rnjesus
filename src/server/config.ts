@@ -28,6 +28,33 @@ export interface Settings {
   hanimeCacheTtlSeconds: number;
   hanimeBudgetRatePerMinute: number | null;
   hanimeBudgetBurst: number;
+  /** Sampled nhentai catalogue index (slice 1): kill switch
+   * (CATALOGUE_INDEX_ENABLED=0 = pure legacy behaviour), sampled
+   * targets/TTLs, and the spare-budget sampler limits. */
+  catalogueIndexEnabled: boolean;
+  catalogueRandomTarget: number;
+  cataloguePopularTarget: number;
+  catalogueRandomTtlSeconds: number;
+  cataloguePopularTtlSeconds: number;
+  catalogueSamplerMaxPerMinute: number;
+  catalogueSamplerMinBucketLevel: number;
+  /** Below this many entries the index is not served from; the
+   * legacy SearchPool path covers the gap. */
+  catalogueMinEntries: number;
+  /** Feed sessions (slice 2): kill switch
+   * (FEED_SESSIONS_ENABLED=0 = create returns 503, client falls
+   * back to legacy routes) and queue/session bounds. */
+  feedSessionsEnabled: boolean;
+  feedReadyWindow: number;
+  feedLowWaterMark: number;
+  feedRefillChunk: number;
+  feedDeliveredRingSize: number;
+  feedSeenCap: number;
+  feedIdleTtlSeconds: number;
+  feedAbsoluteTtlSeconds: number;
+  feedMaxSessions: number;
+  feedMaxConcurrentCreates: number;
+  feedBodyMaxBytes: number;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
@@ -55,8 +82,36 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   hanimeCacheTtlSeconds: 3600,
   hanimeBudgetRatePerMinute: 20,
   hanimeBudgetBurst: 5,
+  catalogueIndexEnabled: true,
+  catalogueRandomTarget: 2500,
+  cataloguePopularTarget: 250,
+  catalogueRandomTtlSeconds: 86_400,
+  cataloguePopularTtlSeconds: 3600,
+  catalogueSamplerMaxPerMinute: 2,
+  catalogueSamplerMinBucketLevel: 3,
+  catalogueMinEntries: 100,
+  feedSessionsEnabled: true,
+  feedReadyWindow: 12,
+  feedLowWaterMark: 8,
+  feedRefillChunk: 5,
+  feedDeliveredRingSize: 100,
+  feedSeenCap: 5000,
+  feedIdleTtlSeconds: 1800,
+  feedAbsoluteTtlSeconds: 21_600,
+  feedMaxSessions: 256,
+  feedMaxConcurrentCreates: 4,
+  feedBodyMaxBytes: 16_384,
 });
 
 export function createSettings(overrides: Partial<Settings> = {}): Settings {
-  return { ...DEFAULT_SETTINGS, ...overrides };
+  // Kill switches are env-driven (main.ts stays untouched); an
+  // explicit override always wins over the environment.
+  const env: Partial<Settings> = {};
+  if (process.env.CATALOGUE_INDEX_ENABLED !== undefined) {
+    env.catalogueIndexEnabled = process.env.CATALOGUE_INDEX_ENABLED !== "0";
+  }
+  if (process.env.FEED_SESSIONS_ENABLED !== undefined) {
+    env.feedSessionsEnabled = process.env.FEED_SESSIONS_ENABLED !== "0";
+  }
+  return { ...DEFAULT_SETTINGS, ...env, ...overrides };
 }

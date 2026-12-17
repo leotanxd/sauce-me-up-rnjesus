@@ -125,6 +125,9 @@ export class JsonHttpClient {
   #cooldownUntil = 0;
   #budgetTokens: number;
   #budgetUpdatedAt: number;
+  /** Last time a caller had to wait for a budget token (the
+   * catalogue sampler stays out of the way for 60s after). */
+  #lastBudgetWaitAt = -Infinity;
 
   constructor(options: JsonHttpClientOptions = {}) {
     this.#metrics = options.metrics ?? null;
@@ -174,6 +177,39 @@ export class JsonHttpClient {
     if (remaining > 0) throw new UpstreamBlocked(remaining);
   }
 
+  /** Seconds of cooldown remaining (0 when none). */
+  cooldownRemaining(): number {
+    return Math.max(0, this.#cooldownUntil - this.#clock());
+  }
+
+  #refillBudget(): void {
+    const rate = this.#budgetRatePerMinute;
+    if (rate === null || rate <= 0) return;
+    const now = this.#clock();
+    const elapsed = now - this.#budgetUpdatedAt;
+    this.#budgetUpdatedAt = now;
+    this.#budgetTokens = Math.min(
+      this.#budgetBurst,
+      this.#budgetTokens + (elapsed * rate) / 60,
+    );
+  }
+
+  /** Peek at the waiting token bucket without consuming: the
+   * catalogue sampler only spends spare budget (level >= 3).
+   * Infinity when the budget is disabled. */
+  budgetLevel(): number {
+    if (this.#budgetRatePerMinute === null || this.#budgetRatePerMinute <= 0) {
+      return Infinity;
+    }
+    this.#refillBudget();
+    return this.#budgetTokens;
+  }
+
+  /** Monotonic seconds when a caller last waited on the bucket. */
+  lastBudgetWaitAt(): number {
+    return this.#lastBudgetWaitAt;
+  }
+
   cooldownUntil(): number | null {
     const remaining = this.#cooldownUntil - this.#clock();
     if (remaining <= 0) return null;
@@ -184,17 +220,12 @@ export class JsonHttpClient {
     const rate = this.#budgetRatePerMinute;
     if (rate === null || rate <= 0) return;
     for (;;) {
-      const now = this.#clock();
-      const elapsed = now - this.#budgetUpdatedAt;
-      this.#budgetUpdatedAt = now;
-      this.#budgetTokens = Math.min(
-        this.#budgetBurst,
-        this.#budgetTokens + (elapsed * rate) / 60,
-      );
+      this.#refillBudget();
       if (this.#budgetTokens >= 1 - 1e-9) {
         this.#budgetTokens = Math.max(0, this.#budgetTokens - 1);
         return;
       }
+      this.#lastBudgetWaitAt = this.#clock();
       const wait = ((1 - this.#budgetTokens) * 60) / rate;
       if (deadline !== null && this.#clock() + wait > deadline) {
         this.#metrics?.budgetExhausted();

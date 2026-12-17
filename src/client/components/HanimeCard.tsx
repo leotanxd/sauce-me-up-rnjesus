@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import type { HanimeItem } from "../../shared/api-types"
 import PillButton, { PILL_BASE, PILL_LG } from "./ui/PillButton"
+import { waitForImage } from "../lib/waitForImage"
 
 type Props = {
   item: HanimeItem
@@ -49,6 +50,47 @@ function HanimeCard({
   }, [current])
 
   const poster = item.coverUrl ?? item.posterUrl
+  // Image variants, same contract as SauceCard: blurred renders
+  // the pre-blurred blurUrl with no CSS filter, revealed renders
+  // cardUrl immediately and swaps to the direct poster once
+  // loaded. Fallback chain on error: variant -> direct poster ->
+  // error panel. Absent variants = previous behaviour exactly.
+  const [failedVariantSrc, setFailedVariantSrc] = useState<string | null>(
+    null,
+  )
+  const [fullReadyFor, setFullReadyFor] = useState<string | null>(null)
+  const blurVariant =
+    item.blurUrl && failedVariantSrc !== item.blurUrl ? item.blurUrl : null
+  const cardVariant =
+    item.cardUrl && failedVariantSrc !== item.cardUrl ? item.cardUrl : null
+  const revealedVariant =
+    !blurred && cardVariant && (poster === null || fullReadyFor !== poster)
+      ? cardVariant
+      : null
+  const displaySrc = blurred
+    ? (blurVariant ?? poster)
+    : (revealedVariant ?? poster)
+  const variantSrc = blurred ? blurVariant : revealedVariant
+  const displayIsVariant = variantSrc !== null && displaySrc === variantSrc
+  const displayIsPreBlurred =
+    blurred && blurVariant !== null && displaySrc === blurVariant
+  useEffect(() => {
+    if (!revealedVariant || !poster) return
+    let cancelled = false
+    void waitForImage(poster).then(() => {
+      if (!cancelled) setFullReadyFor(poster)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [revealedVariant, poster])
+  const handleImgError = () => {
+    if (displayIsVariant && displaySrc) {
+      setFailedVariantSrc(displaySrc)
+      return
+    }
+    setImgError(true)
+  }
   const chromeClass = `transition-opacity duration-200 ${
     dimmed ? "opacity-0 invisible pointer-events-none" : "opacity-100 visible"
   }`
@@ -77,17 +119,17 @@ function HanimeCard({
       aria-hidden={!current || undefined}
       className={`sauce-card relative flex items-center justify-center bg-black overflow-hidden${nearActive ? " will-change-transform" : ""}`}
     >
-      {poster ? (
+      {displaySrc ? (
         <img
-          key={`${poster}:${retryNonce}`}
-          src={poster}
+          key={`${displaySrc}:${retryNonce}`}
+          src={displaySrc}
           alt={blurred ? "" : item.title}
           aria-hidden={blurred}
           draggable={false}
           decoding="async"
           fetchPriority={priority === "high" ? "high" : undefined}
-          onError={() => setImgError(true)}
-          className={`sauce-img ${blurred ? "is-blurred" : "is-clear"} absolute inset-0 h-full w-full object-contain select-none`}
+          onError={handleImgError}
+          className={`sauce-img ${blurred ? (displayIsPreBlurred ? "is-blurred-pre" : "is-blurred") : "is-clear"} absolute inset-0 h-full w-full object-contain select-none`}
         />
       ) : (
         <p className="text-neutral-500 text-sm px-8 text-center">

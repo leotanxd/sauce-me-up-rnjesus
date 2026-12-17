@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { StrictMode } from "react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import type { Sauce } from "../../shared/api-types"
+import type { FeedItem, Sauce } from "../../shared/api-types"
 
 vi.mock("../lib/api", () => {
   // A faithful ApiError stand-in: the hook branches on
@@ -21,19 +21,20 @@ vi.mock("../lib/api", () => {
   }
   return {
     ApiError,
-    fetchNextSauce: vi.fn(),
-    fetchSauceBatch: vi.fn(),
+    fetchFeedFirst: vi.fn(),
+    fetchFeedBatch: vi.fn(),
     fetchSaucePages: vi.fn(),
   }
 })
 
-import { ApiError, fetchNextSauce, fetchSauceBatch } from "../lib/api"
+import { ApiError, fetchFeedBatch, fetchFeedFirst } from "../lib/api"
+import type { FeedBatchResult, FeedFirstResult } from "../lib/api"
 import { BUFFER_TARGET } from "../lib/config"
 import { SEEN_STORAGE_KEY } from "../lib/seenSauce"
 import { useSauceFeed } from "./useSauceFeed"
 
-const mockNext = vi.mocked(fetchNextSauce)
-const mockBatch = vi.mocked(fetchSauceBatch)
+const mockNext = vi.mocked(fetchFeedFirst)
+const mockBatch = vi.mocked(fetchFeedBatch)
 
 const sauce = (id: number): Sauce => ({
   id,
@@ -42,6 +43,15 @@ const sauce = (id: number): Sauce => ({
   firstImageUrl: `https://img.example/${id}.jpg`,
   thumbnailUrl: `https://img.example/${id}-thumb.jpg`,
   pageCount: 5,
+})
+
+const first = (id: number): FeedFirstResult => ({
+  kind: "item",
+  item: sauce(id),
+})
+const batchOf = (items: FeedItem[]): FeedBatchResult => ({
+  items,
+  state: "ready",
 })
 
 function deferred<T>() {
@@ -55,15 +65,15 @@ function deferred<T>() {
 }
 
 /** A fetch that never settles: a cycle parked in flight. */
-const hanging = () => new Promise<Sauce>(() => {})
-const hangingBatch = () => new Promise<Sauce[]>(() => {})
+const hanging = () => new Promise<FeedFirstResult>(() => {})
+const hangingBatch = () => new Promise<FeedBatchResult>(() => {})
 
 /** Standing mocks: /next and /batch both serve fresh sauces. */
 function mockFreshFrom(start: number) {
   let id = start
-  mockNext.mockImplementation(async () => sauce(id++))
-  mockBatch.mockImplementation(async (n = 5) =>
-    Array.from({ length: n }, () => sauce(id++)),
+  mockNext.mockImplementation(async () => first(id++))
+  mockBatch.mockImplementation(async ({ n }) =>
+    batchOf(Array.from({ length: n }, () => sauce(id++))),
   )
   return () => id
 }
@@ -103,10 +113,10 @@ beforeEach(() => {
 describe("useSauceFeed deep buffer", () => {
   it("replaces the aborted first cycle under StrictMode instead of deadlocking on loading", async () => {
     let calls = 0
-    mockNext.mockImplementation((_mode, signal) => {
+    mockNext.mockImplementation(({ signal }) => {
       calls += 1
       if (calls === 1) {
-        return new Promise<Sauce>((_resolve, reject) => {
+        return new Promise<FeedFirstResult>((_resolve, reject) => {
           signal?.addEventListener("abort", () => {
             const error = new Error("aborted")
             error.name = "AbortError"
@@ -114,10 +124,10 @@ describe("useSauceFeed deep buffer", () => {
           })
         })
       }
-      return Promise.resolve(sauce(calls))
+      return Promise.resolve(first(calls))
     })
-    mockBatch.mockImplementation(async (n = 5) =>
-      Array.from({ length: n }, (_, i) => sauce(100 + i)),
+    mockBatch.mockImplementation(async ({ n }) =>
+      batchOf(Array.from({ length: n }, (_, i) => sauce(100 + i))),
     )
     render(
       <StrictMode>
@@ -130,21 +140,21 @@ describe("useSauceFeed deep buffer", () => {
     await waitFor(() => expect(hook.loadingMore).toBe(false))
   })
 
-  it("first card from /next, then one batch fills the buffer to BUFFER_TARGET", async () => {
-    const fill = deferred<Sauce[]>()
-    mockNext.mockResolvedValueOnce(sauce(1))
+  it("first card from a single fetch, then one batch fills the buffer to BUFFER_TARGET", async () => {
+    const fill = deferred<FeedBatchResult>()
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch.mockReturnValueOnce(fill.promise)
     render(<Harness />)
 
-    // First sauce renders the moment /next succeeds — no batch wait.
+    // First sauce renders the moment the single succeeds — no batch wait.
     await waitFor(() => expect(hook.items).toHaveLength(1))
     // The buffer fill is already under way, sized to the shortfall.
     await waitFor(() => expect(mockBatch).toHaveBeenCalledTimes(1))
-    expect(mockBatch.mock.calls[0][0]).toBe(BUFFER_TARGET)
-    expect(mockBatch.mock.calls[0][1]).toBe("random")
+    expect(mockBatch.mock.calls[0][0].n).toBe(BUFFER_TARGET)
+    expect(mockBatch.mock.calls[0][0].mode).toBe("random")
 
     await act(async () => {
-      fill.resolve([sauce(2), sauce(3), sauce(4), sauce(5)])
+      fill.resolve(batchOf([sauce(2), sauce(3), sauce(4), sauce(5)]))
     })
     expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5])
     expect(hook.error).toBeNull()
@@ -165,42 +175,42 @@ describe("useSauceFeed deep buffer", () => {
     // Buffer dropped to 3: one batch of exactly 1.
     await waitFor(() => expect(hook.items).toHaveLength(2 + BUFFER_TARGET))
     expect(mockBatch).toHaveBeenCalledTimes(2)
-    expect(mockBatch.mock.calls[1][0]).toBe(1)
+    expect(mockBatch.mock.calls[1][0].n).toBe(1)
 
     await scrollToIndex(3)
     await waitFor(() => expect(hook.items).toHaveLength(4 + BUFFER_TARGET))
-    expect(mockBatch.mock.calls[2][0]).toBe(2)
+    expect(mockBatch.mock.calls[2][0].n).toBe(2)
     expect(hook.error).toBeNull()
   })
 
   it("filters duplicates within/across a batch and tops up bounded", async () => {
-    mockNext.mockResolvedValueOnce(sauce(1))
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch
       // Shortfall 4: two fresh, one already-seen, one intra-batch dup.
-      .mockResolvedValueOnce([sauce(2), sauce(1), sauce(3), sauce(3)])
+      .mockResolvedValueOnce(batchOf([sauce(2), sauce(1), sauce(3), sauce(3)]))
       // Top-up shortfall 2: both fresh.
-      .mockResolvedValueOnce([sauce(4), sauce(5)])
+      .mockResolvedValueOnce(batchOf([sauce(4), sauce(5)]))
       .mockImplementation(() => hangingBatch())
     render(<Harness />)
     await waitFor(() =>
       expect(hook.items.map((s) => s.id)).toEqual([1, 2, 3, 4, 5]),
     )
     expect(mockBatch).toHaveBeenCalledTimes(2)
-    expect(mockBatch.mock.calls[1][0]).toBe(2)
+    expect(mockBatch.mock.calls[1][0].n).toBe(2)
     expect(hook.error).toBeNull()
   })
 
   it("exhausted when every batch attempt is already-seen; retry recovers", async () => {
-    mockNext.mockResolvedValueOnce(sauce(1))
-    mockBatch.mockImplementation(async () => [sauce(1)])
+    mockNext.mockResolvedValueOnce(first(1))
+    mockBatch.mockImplementation(async () => batchOf([sauce(1)]))
     render(<Harness />)
     await waitFor(() => expect(hook.error).toBe("No new sauce right now."))
     expect(mockBatch).toHaveBeenCalledTimes(3) // PREFETCH_ATTEMPTS bound
     expect(hook.items).toHaveLength(1)
     expect(hook.loadingMore).toBe(false)
 
-    mockBatch.mockImplementation(async (n = 5) =>
-      Array.from({ length: n }, (_, i) => sauce(10 + i)),
+    mockBatch.mockImplementation(async ({ n }) =>
+      batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
     )
     act(() => hook.retry())
     await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
@@ -229,11 +239,11 @@ describe("useSauceFeed deep buffer", () => {
   it("waits out a batch 503's Retry-After and auto-retries when it ends", async () => {
     vi.useFakeTimers()
     try {
-      mockNext.mockResolvedValueOnce(sauce(1))
+      mockNext.mockResolvedValueOnce(first(1))
       mockBatch
-        .mockRejectedValueOnce(new ApiError(503, "/api/sauce/batch", 30))
-        .mockImplementation(async (n = 5) =>
-          Array.from({ length: n }, (_, i) => sauce(10 + i)),
+        .mockRejectedValueOnce(new ApiError(503, "/api/feed", 30))
+        .mockImplementation(async ({ n }) =>
+          batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
         )
       render(<Harness />)
       await act(async () => {})
@@ -263,11 +273,11 @@ describe("useSauceFeed deep buffer", () => {
   it("a manual retry during a 503 wait fires at once and cancels the timer", async () => {
     vi.useFakeTimers()
     try {
-      mockNext.mockResolvedValueOnce(sauce(1))
+      mockNext.mockResolvedValueOnce(first(1))
       mockBatch
-        .mockRejectedValueOnce(new ApiError(503, "/api/sauce/batch", 30))
-        .mockImplementation(async (n = 5) =>
-          Array.from({ length: n }, (_, i) => sauce(10 + i)),
+        .mockRejectedValueOnce(new ApiError(503, "/api/feed", 30))
+        .mockImplementation(async ({ n }) =>
+          batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
         )
       render(<Harness />)
       await act(async () => {})
@@ -290,8 +300,8 @@ describe("useSauceFeed deep buffer", () => {
   })
 
   it("discards a stale load that resolves after a mode switch, and aborts it", async () => {
-    const randomLoad = deferred<Sauce>()
-    const popularLoad = deferred<Sauce>()
+    const randomLoad = deferred<FeedFirstResult>()
+    const popularLoad = deferred<FeedFirstResult>()
     mockNext
       .mockReturnValueOnce(randomLoad.promise)
       .mockReturnValueOnce(popularLoad.promise)
@@ -299,22 +309,22 @@ describe("useSauceFeed deep buffer", () => {
     mockBatch.mockImplementation(() => hangingBatch())
     render(<Harness />)
     await waitFor(() => expect(mockNext).toHaveBeenCalledTimes(1))
-    const randomSignal = mockNext.mock.calls[0][1] as AbortSignal
+    const randomSignal = mockNext.mock.calls[0][0].signal as AbortSignal
     expect(randomSignal.aborted).toBe(false)
 
     act(() => hook.switchMode(true))
     expect(hook.popular).toBe(true)
     await waitFor(() => expect(mockNext).toHaveBeenCalledTimes(2))
-    expect(mockNext.mock.calls[1][0]).toBe("popular")
+    expect(mockNext.mock.calls[1][0].mode).toBe("popular")
     expect(randomSignal.aborted).toBe(true)
 
     await act(async () => {
-      randomLoad.resolve(sauce(50))
+      randomLoad.resolve(first(50))
     })
     expect(hook.items).toHaveLength(0)
 
     await act(async () => {
-      popularLoad.resolve(sauce(7))
+      popularLoad.resolve(first(7))
     })
     expect(hook.items.map((s) => s.id)).toEqual([7])
   })
@@ -325,21 +335,21 @@ describe("useSauceFeed deep buffer", () => {
     await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
     const nextCalls = mockNext.mock.calls.length
 
-    const popularLoad = deferred<Sauce>()
+    const popularLoad = deferred<FeedFirstResult>()
     mockNext.mockReturnValueOnce(popularLoad.promise)
     act(() => hook.prefetchMode(true))
     // Fetch started during the (simulated) fade, feed untouched.
     expect(mockNext).toHaveBeenCalledTimes(nextCalls + 1)
-    expect(mockNext.mock.calls[nextCalls][0]).toBe("popular")
+    expect(mockNext.mock.calls[nextCalls][0].mode).toBe("popular")
     expect(hook.popular).toBe(false)
     expect(hook.items).toHaveLength(1 + BUFFER_TARGET)
 
     act(() => hook.switchMode(true))
     expect(hook.popular).toBe(true)
-    // No second /next: the prefetch promise is the first card.
+    // No second single: the prefetch promise is the first card.
     expect(mockNext).toHaveBeenCalledTimes(nextCalls + 1)
     await act(async () => {
-      popularLoad.resolve(sauce(77))
+      popularLoad.resolve(first(77))
     })
     await waitFor(() => expect(hook.items[0]?.id).toBe(77))
     await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
@@ -348,12 +358,12 @@ describe("useSauceFeed deep buffer", () => {
   it("keeps at most one cycle in flight while advancing rapidly", async () => {
     let inFlight = 0
     let maxInFlight = 0
-    const pending: Array<ReturnType<typeof deferred<Sauce[]>>> = []
-    mockNext.mockResolvedValueOnce(sauce(1))
+    const pending: Array<ReturnType<typeof deferred<FeedBatchResult>>> = []
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch.mockImplementation(() => {
       inFlight += 1
       maxInFlight = Math.max(maxInFlight, inFlight)
-      const d = deferred<Sauce[]>()
+      const d = deferred<FeedBatchResult>()
       pending.push(d)
       return d.promise.finally(() => {
         inFlight -= 1
@@ -368,30 +378,30 @@ describe("useSauceFeed deep buffer", () => {
     expect(mockBatch).toHaveBeenCalledTimes(1)
 
     await act(async () => {
-      pending[0].resolve([sauce(2), sauce(3), sauce(4), sauce(5)])
+      pending[0].resolve(batchOf([sauce(2), sauce(3), sauce(4), sauce(5)]))
     })
     // Buffer now 5-1-2=2 < 4: exactly one refill starts.
     await waitFor(() => expect(mockBatch).toHaveBeenCalledTimes(2))
-    expect(mockBatch.mock.calls[1][0]).toBe(2)
+    expect(mockBatch.mock.calls[1][0].n).toBe(2)
     await act(async () => {
-      pending[1].resolve([sauce(6), sauce(7)])
+      pending[1].resolve(batchOf([sauce(6), sauce(7)]))
     })
     await waitFor(() => expect(hook.loadingMore).toBe(false))
     expect(maxInFlight).toBe(1)
   })
 
   it("aborts the in-flight cycle on unmount, silently", async () => {
-    const fill = deferred<Sauce[]>()
-    mockNext.mockResolvedValueOnce(sauce(1))
+    const fill = deferred<FeedBatchResult>()
+    mockNext.mockResolvedValueOnce(first(1))
     mockBatch.mockReturnValueOnce(fill.promise)
     const { unmount } = render(<Harness />)
     await waitFor(() => expect(mockBatch).toHaveBeenCalledTimes(1))
-    const signal = mockBatch.mock.calls[0][2] as AbortSignal
+    const signal = mockBatch.mock.calls[0][0].signal as AbortSignal
     expect(signal.aborted).toBe(false)
     unmount()
     expect(signal.aborted).toBe(true)
     await act(async () => {
-      fill.resolve([sauce(2)])
+      fill.resolve(batchOf([sauce(2)]))
     })
     expect(mockBatch).toHaveBeenCalledTimes(1)
   })
@@ -439,9 +449,9 @@ describe("useSauceFeed deep buffer", () => {
   it("sets an error on initial failure and retry() recovers", async () => {
     mockNext
       .mockRejectedValueOnce(new Error("backend down"))
-      .mockImplementation(async () => sauce(9))
-    mockBatch.mockImplementation(async (n = 5) =>
-      Array.from({ length: n }, (_, i) => sauce(20 + i)),
+      .mockImplementation(async () => first(9))
+    mockBatch.mockImplementation(async ({ n }) =>
+      batchOf(Array.from({ length: n }, (_, i) => sauce(20 + i))),
     )
     render(<Harness />)
     await waitFor(() => expect(hook.error).not.toBeNull())
@@ -476,6 +486,80 @@ describe("useSauceFeed deep buffer", () => {
   })
 })
 
+describe("useSauceFeed session page states", () => {
+  it("a waiting first page arms the auto-retry instead of erroring", async () => {
+    vi.useFakeTimers()
+    try {
+      mockNext
+        .mockResolvedValueOnce({ kind: "waiting", seconds: 5 })
+        .mockResolvedValueOnce(first(1))
+      mockBatch.mockImplementation(async ({ n }) =>
+        batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
+      )
+      render(<Harness />)
+      await act(async () => {})
+      expect(hook.waitSeconds).toBe(5)
+      expect(hook.error).toBeNull()
+      expect(hook.items).toHaveLength(0)
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000)
+      })
+      await act(async () => {})
+      expect(hook.items).toHaveLength(1 + BUFFER_TARGET)
+      expect(hook.waitSeconds).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("an exhausted refill page appends its cards, then holds; retry recovers", async () => {
+    mockNext.mockResolvedValueOnce(first(1))
+    mockBatch.mockResolvedValueOnce({
+      items: [sauce(2)],
+      state: "exhausted",
+    })
+    render(<Harness />)
+    await waitFor(() => expect(hook.error).toBe("No new sauce right now."))
+    expect(hook.items.map((s) => s.id)).toEqual([1, 2])
+
+    mockBatch.mockImplementation(async ({ n }) =>
+      batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
+    )
+    act(() => hook.retry())
+    await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
+    expect(hook.error).toBeNull()
+  })
+
+  it("a waiting refill page with no cards waits out retryAfterSeconds", async () => {
+    vi.useFakeTimers()
+    try {
+      mockNext.mockResolvedValueOnce(first(1))
+      mockBatch
+        .mockResolvedValueOnce({
+          items: [],
+          state: "waiting",
+          retryAfterSeconds: 7,
+        })
+        .mockImplementation(async ({ n }) =>
+          batchOf(Array.from({ length: n }, (_, i) => sauce(10 + i))),
+        )
+      render(<Harness />)
+      await act(async () => {})
+      await act(async () => {})
+      expect(hook.waitSeconds).toBe(7)
+      expect(hook.error).toBeNull()
+      await act(async () => {
+        vi.advanceTimersByTime(7_000)
+      })
+      await act(async () => {})
+      expect(hook.items).toHaveLength(1 + BUFFER_TARGET)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe("useSauceFeed persisted seen list", () => {
   const seedStorage = (seen: { random: number[]; popular: number[] }) =>
     window.localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify(seen))
@@ -484,10 +568,10 @@ describe("useSauceFeed persisted seen list", () => {
     seedStorage({ random: [1], popular: [] })
     // Initial single 1 is persisted-seen, retry lands 2; batch
     // contains persisted 1 again plus fresh — filtered + topped up.
-    mockNext.mockResolvedValueOnce(sauce(1)).mockResolvedValueOnce(sauce(2))
+    mockNext.mockResolvedValueOnce(first(1)).mockResolvedValueOnce(first(2))
     mockBatch
-      .mockResolvedValueOnce([sauce(1), sauce(3), sauce(4), sauce(5)])
-      .mockResolvedValueOnce([sauce(6)])
+      .mockResolvedValueOnce(batchOf([sauce(1), sauce(3), sauce(4), sauce(5)]))
+      .mockResolvedValueOnce(batchOf([sauce(6)]))
     render(<Harness />)
     await waitFor(() =>
       expect(hook.items.map((s) => s.id)).toEqual([2, 3, 4, 5, 6]),
@@ -514,9 +598,9 @@ describe("useSauceFeed persisted seen list", () => {
   it("keeps the modes' seen lists independent across switches", async () => {
     seedStorage({ random: [], popular: [10] })
     let id = 10
-    mockNext.mockImplementation(async () => sauce(id++))
-    mockBatch.mockImplementation(async (n = 5) =>
-      Array.from({ length: n }, () => sauce(id++)),
+    mockNext.mockImplementation(async () => first(id++))
+    mockBatch.mockImplementation(async ({ n }) =>
+      batchOf(Array.from({ length: n }, () => sauce(id++))),
     )
     render(<Harness />)
     // Random serves 10 (Popular's list is not Random's) + buffer.
@@ -531,7 +615,7 @@ describe("useSauceFeed persisted seen list", () => {
 
   it("exhausted when every initial attempt is persisted-seen", async () => {
     seedStorage({ random: [1, 2, 3], popular: [] })
-    mockNext.mockImplementation(async () => sauce(1))
+    mockNext.mockImplementation(async () => first(1))
     mockBatch.mockImplementation(() => hangingBatch())
     render(<Harness />)
     await waitFor(() => expect(hook.error).toBe("No new sauce right now."))
@@ -581,12 +665,15 @@ describe("useSauceFeed source switching", () => {
       views: 10,
       likes: 1,
     })
-    mockNext.mockImplementation(async (_mode, _signal, source) =>
-      source === "hanime" ? hanime(haId++) : sauce(nhId++),
-    )
-    mockBatch.mockImplementation(async (n = 5, _mode, _signal, source) =>
-      Array.from({ length: n }, () =>
-        source === "hanime" ? hanime(haId++) : sauce(nhId++),
+    mockNext.mockImplementation(async ({ source }) => ({
+      kind: "item" as const,
+      item: source === "hanime" ? hanime(haId++) : sauce(nhId++),
+    }))
+    mockBatch.mockImplementation(async ({ n, source }) =>
+      batchOf(
+        Array.from({ length: n }, () =>
+          source === "hanime" ? hanime(haId++) : sauce(nhId++),
+        ),
       ),
     )
     render(<Harness />)

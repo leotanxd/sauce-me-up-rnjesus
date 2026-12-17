@@ -11,6 +11,7 @@
 
 import type { FeedMode, HanimeItem } from "../../shared/api-types.js";
 import { HttpError } from "../http/errors.js";
+import { mintVariantUrls, registerImageHosts } from "../img/index.js";
 import { consoleLogger, type Logger } from "../http/request-context.js";
 import type { Metrics } from "../metrics.js";
 import { monotonicSeconds, RecentServedStore, type Clock } from "../stores.js";
@@ -87,9 +88,15 @@ export function parseHanimeIndex(payload: unknown): HanimeItem[] {
     const item = parseHanimeEntry(entry);
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
-    items.push(item);
+    items.push(withVariants(item));
   }
   return items;
+}
+
+function withVariants(item: HanimeItem): HanimeItem {
+  const source = item.posterUrl ?? item.coverUrl;
+  if (source) registerImageHosts([source]);
+  return { ...item, ...mintVariantUrls(source) };
 }
 
 export class HanimePicker {
@@ -222,7 +229,7 @@ export class HanimePicker {
     const catalogue = await this.#loadCatalogue();
     const item = this.#draw(catalogue, mode);
     this.#metrics?.hanimePickServed();
-    return item;
+    return withVariants(item);
   }
 
   async batch(
@@ -238,7 +245,7 @@ export class HanimePicker {
       const item = this.#draw(catalogue, mode);
       if (seen.has(item.id)) continue;
       seen.add(item.id);
-      items.push(item);
+      items.push(withVariants(item));
     }
     this.#metrics?.hanimePickServed(items.length);
     return { items, errors: 0 };

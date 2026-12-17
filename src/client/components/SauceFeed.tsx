@@ -8,7 +8,6 @@ import ModeToggle from "./ModeToggle"
 import PillButton from "./ui/PillButton"
 import { useSauceFeed } from "../hooks/useSauceFeed"
 import { useUiZoom } from "../hooks/useUiZoom"
-import { BUFFER_TARGET } from "../lib/config"
 import { preconnectImageOrigin } from "../lib/preconnect"
 import { preloadThumbs } from "../lib/preloadThumbs"
 
@@ -40,6 +39,8 @@ export default function SauceFeed() {
     waitSeconds,
     retry,
     activeIndex,
+    bufferTarget,
+    feedGen,
     onFeedScroll,
     feedRef,
   } = useSauceFeed()
@@ -82,23 +83,30 @@ export default function SauceFeed() {
     }
   }, [waitSeconds])
   // Preconnect the image origins of the active + buffered cards
-  // (cap 4 inside preconnect) and preload+decode their
-  // thumbnails, so a fast swipe lands on an already-painted card
-  // (TikTok-fast scroll Slice B). Thumbnails only; full images
-  // keep SauceCard's 700 ms dwell rule.
+  // (cap 4 inside preconnect) and decode-ahead their blurred
+  // images, so a fast swipe lands on an already-painted card.
+  // The range follows the velocity-adaptive buffer target; the
+  // queue is generation-scoped so a mode/source switch flushes
+  // the old feed's decodes. Preload uses the tiny blurUrl variant
+  // when minted (same origin, no preconnect needed); preconnect
+  // targets the direct image origin the reveal will need. Full
+  // images keep SauceCard's 700 ms dwell rule.
   useEffect(() => {
-    const thumbOf = (item: (typeof items)[number]) =>
+    const directOf = (item: (typeof items)[number]) =>
       isHanimeItem(item)
         ? (item.coverUrl ?? item.posterUrl)
         : (item.thumbnailUrl ?? item.firstImageUrl)
-    const buffered = items.slice(activeIndex, activeIndex + BUFFER_TARGET + 1)
+    const blurredOf = (item: (typeof items)[number]) =>
+      item.blurUrl ?? directOf(item)
+    const buffered = items.slice(activeIndex, activeIndex + bufferTarget + 1)
     for (const item of buffered) {
-      preconnectImageOrigin(thumbOf(item))
+      preconnectImageOrigin(directOf(item))
     }
     preloadThumbs(
-      items.slice(activeIndex + 1, activeIndex + BUFFER_TARGET + 1).map(thumbOf),
+      items.slice(activeIndex + 1, activeIndex + bufferTarget + 1).map(blurredOf),
+      feedGen,
     )
-  }, [items, activeIndex])
+  }, [items, activeIndex, bufferTarget, feedGen])
   const liveRegion = (
     <div className="sr-only" aria-live="polite" aria-atomic="true">
       {announcement}

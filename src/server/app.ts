@@ -22,10 +22,17 @@ import {
 import { matchRoute } from "./http/router.js";
 import { createStaticHandler } from "./http/static-files.js";
 import { Metrics } from "./metrics.js";
-import { SaucePicker } from "./picker.js";
+import {
+  FeedSessionExpiredError,
+  FeedSessionManager,
+  SaucePicker,
+} from "./picker.js";
 import { buildHealth } from "./routes/meta.js";
 import {
   parseBatchQuery,
+  parseFeedCardsRequest,
+  parseFeedCreateRequest,
+  parseFeedDeleteRequest,
   parseNextQuery,
   parsePagesPath,
 } from "./routes/sauce.js";
@@ -35,12 +42,16 @@ import { NhentaiClient, type UpstreamClient } from "./upstream/client.js";
 import { JsonHttpClient } from "./upstream/http-client.js";
 import { SearchPool } from "./upstream/pools.js";
 import { HanimePicker } from "./upstream/hanime.js";
+import { CatalogueIndex } from "./upstream/catalogue-index.js";
+import { handleImageRequest } from "./img/index.js";
 
 export interface CreateAppOptions {
   settings?: Partial<Settings>;
   client?: UpstreamClient;
   picker?: SaucePicker;
   hanimePicker?: HanimePicker;
+  catalogue?: CatalogueIndex | null;
+  feedSessions?: FeedSessionManager;
   metrics?: Metrics | null;
   frontendDist?: string | null;
   warmUp?: boolean;
@@ -55,6 +66,8 @@ export interface SauceApp {
   client: UpstreamClient;
   picker: SaucePicker;
   hanimePicker: HanimePicker;
+  catalogue: CatalogueIndex | null;
+  feedSessions: FeedSessionManager;
   metrics: Metrics | null;
   warmUpPromise: Promise<void>;
   close: () => Promise<void>;
@@ -98,6 +111,8 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
         ? new Metrics(clock)
         : null;
 
+  const recent = new RecentServedStore(settings.recentMax);
+  let catalogue = options.catalogue ?? null;
   let client = options.client;
   if (!client) {
     const http = new JsonHttpClient({
@@ -108,6 +123,20 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       metrics,
       logger,
       clock,
+    });
+    catalogue ??= new CatalogueIndex(http, {
+      enabled: settings.catalogueIndexEnabled,
+      randomTarget: settings.catalogueRandomTarget,
+      popularTarget: settings.cataloguePopularTarget,
+      randomTtlSeconds: settings.catalogueRandomTtlSeconds,
+      popularTtlSeconds: settings.cataloguePopularTtlSeconds,
+      samplerMaxPerMinute: settings.catalogueSamplerMaxPerMinute,
+      samplerMinBucketLevel: settings.catalogueSamplerMinBucketLevel,
+      minEntries: settings.catalogueMinEntries,
+      metrics,
+      logger,
+      clock,
+      isReserved: (id) => recent.has(id),
     });
     client = new NhentaiClient({
       http,
@@ -121,6 +150,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
         logger,
         clock,
       }),
+      catalogue,
     });
   }
 
@@ -128,7 +158,8 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     options.picker ??
     new SaucePicker({
       client,
-      recent: new RecentServedStore(settings.recentMax),
+      catalogue,
+      recent,
       details: new DetailCache(
         settings.detailTtlSeconds,
         settings.detailCacheMax,
@@ -159,6 +190,17 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       recentMax: settings.recentMax,
       enabled: settings.hanimeEnabled,
       upstream502Text: settings.upstream502Text,
+      metrics,
+      logger,
+      clock,
+    });
+
+  const feedSessions =
+    options.feedSessions ??
+    new FeedSessionManager({
+      nhentai: picker,
+      hanime: hanimePicker,
+      settings,
       metrics,
       logger,
       clock,
@@ -263,6 +305,31 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
             );
             return;
           }
+          case "feed-create": {
+            const request = await parseFeedCreateRequest(
+              req,
+              settings.feedBodyMaxBytes,
+            );
+            sendJson(req, res, 201, await feedSessions.create(request));
+            return;
+          }
+          case "feed-cards": {
+            const { feedId, after, n } = parseFeedCardsRequest(
+              route.feedId,
+              url.searchParams,
+            );
+            sendJson(req, res, 200, feedSessions.page(feedId, after, n));
+            return;
+          }
+          case "feed-delete": {
+            feedSessions.delete(parseFeedDeleteRequest(route.feedId));
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          case "img":
+            await handleImageRequest(req, res, route);
+            return;
           case "pages": {
             const galleryId = parsePagesPath(route.galleryId);
             sendJson(req, res, 200, await picker.pages(galleryId));
@@ -278,6 +345,13 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       } catch (error) {
         if (res.headersSent) {
           res.destroy(error instanceof Error ? error : undefined);
+          return;
+        }
+        if (error instanceof FeedSessionExpiredError) {
+          sendJson(req, res, 410, {
+            detail: "Feed session expired.",
+            code: "feed_session_expired",
+          });
           return;
         }
         if (error instanceof HttpError) {
@@ -342,6 +416,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       });
       server.closeIdleConnections?.();
     });
+    catalogue?.close();
     await client.close?.();
     await hanimePicker.close();
   };
@@ -353,6 +428,8 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     client,
     picker,
     hanimePicker,
+    catalogue,
+    feedSessions,
     metrics,
     warmUpPromise,
     close,

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Sauce } from "../../shared/api-types"
 import { IntersectionObserverStub } from "../test/setup"
@@ -6,6 +6,8 @@ import { IntersectionObserverStub } from "../test/setup"
 vi.mock("../lib/api", () => ({
   fetchNextSauce: vi.fn(),
   fetchSauceBatch: vi.fn(),
+  fetchFeedFirst: vi.fn(),
+  fetchFeedBatch: vi.fn(),
   fetchSaucePages: vi.fn(),
 }))
 
@@ -1034,5 +1036,82 @@ describe("SauceCard thumbnail while blurred", () => {
     expect(container.querySelector("img")!.getAttribute("src")).toBe(
       longTitle.firstImageUrl,
     )
+  })
+})
+
+describe("SauceCard image variants", () => {
+  const variantSauce: Sauce = {
+    id: 21,
+    title: "Variant sauce",
+    url: "https://nhentai.net/g/21/",
+    firstImageUrl: "https://img.example/21.jpg",
+    thumbnailUrl: "https://img.example/21-thumb.jpg",
+    blurUrl: "https://sauce.example/api/img/blur/21",
+    cardUrl: "https://sauce.example/api/img/card/21",
+    pageCount: 5,
+  }
+  const img = (container: HTMLElement) =>
+    container.querySelector("img.sauce-img") as HTMLImageElement
+
+  it("blurred renders blurUrl with no CSS filter class", () => {
+    const { container } = renderCard(variantSauce)
+    expect(img(container).src).toBe(variantSauce.blurUrl)
+    expect(img(container).className).toContain("is-blurred-pre")
+    expect(img(container).className).not.toContain("is-blurred ")
+  })
+
+  it("blurUrl error falls back to the direct thumbnail, then the panel", () => {
+    const { container } = renderCard(variantSauce)
+    fireEvent.error(img(container))
+    expect(img(container).src).toBe(variantSauce.thumbnailUrl)
+    expect(img(container).className).toContain("is-blurred")
+    expect(screen.queryByText("This page didn't load.")).toBeNull()
+    fireEvent.error(img(container))
+    expect(screen.getByText("This page didn't load.")).not.toBeNull()
+  })
+
+  it("revealed renders cardUrl immediately, then swaps to the full image", async () => {
+    const { container, rerender } = renderCard(variantSauce)
+    rerender(
+      <SauceCard
+        sauce={variantSauce}
+        blurred={false}
+        onToggleBlur={() => {}}
+        dimmed={false}
+        onToggleDim={() => {}}
+      />,
+    )
+    expect(img(container).src).toBe(variantSauce.cardUrl)
+    await waitFor(() =>
+      expect(img(container).src).toBe(variantSauce.firstImageUrl),
+    )
+  })
+
+  it("cardUrl error falls back to the direct full image", () => {
+    const { container, rerender } = renderCard(variantSauce)
+    rerender(
+      <SauceCard
+        sauce={variantSauce}
+        blurred={false}
+        onToggleBlur={() => {}}
+        dimmed={false}
+        onToggleDim={() => {}}
+      />,
+    )
+    expect(img(container).src).toBe(variantSauce.cardUrl)
+    fireEvent.error(img(container))
+    expect(img(container).src).toBe(variantSauce.firstImageUrl)
+    expect(screen.queryByText("This page didn't load.")).toBeNull()
+  })
+
+  it("without variants, blurred still uses the thumbnail + CSS blur", () => {
+    const { container } = renderCard({
+      ...variantSauce,
+      blurUrl: undefined,
+      cardUrl: undefined,
+    })
+    expect(img(container).src).toBe(variantSauce.thumbnailUrl)
+    expect(img(container).className).toContain("is-blurred")
+    expect(img(container).className).not.toContain("is-blurred-pre")
   })
 })

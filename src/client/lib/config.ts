@@ -27,6 +27,15 @@ export const PREFETCH_ATTEMPTS = 3
  * more of it. Named so Leo can tune it after trying testing. */
 export const BUFFER_TARGET = 4
 
+/** Velocity-adaptive buffer tiers (lib/velocity.ts): the target
+ * starts at BUFFER_TARGET (normal) and moves between these as the
+ * scroll velocity changes — calm while reading, deep while
+ * flinging. Fling 8 stays inside the server batch cap (10), so a
+ * refill is still one call. Named so Leo can tune after testing. */
+export const BUFFER_TARGET_CALM = 2
+export const BUFFER_TARGET_FAST = 6
+export const BUFFER_TARGET_FLING = 8
+
 /** Cards retained behind the active one (Slice D). Older items are
  * trimmed with scrollTop compensation so placeholder DOM and list
  * reconciliation stay bounded in marathon sessions. */

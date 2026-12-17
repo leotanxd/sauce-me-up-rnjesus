@@ -454,3 +454,267 @@ describe("api fetch outer-signal cleanup", () => {
     expect(abortHandlers(remove)).toEqual(added)
   })
 })
+
+describe("feed-session client", () => {
+  const item = (id: number) => ({
+    id,
+    title: `Sauce ${id}`,
+    url: `https://nhentai.net/g/${id}/`,
+    firstImageUrl: `https://img.example/${id}.jpg`,
+    pageCount: 5,
+  })
+  const cards = (from: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      seq: from + i,
+      item: item(from + i + 1),
+    }))
+  const json = (status: number, body: unknown) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    json: async () => body,
+  })
+
+  /** Fresh module per test: the page-load legacy-fallback flag and
+   * cold-start flag are module state. */
+  async function freshApi() {
+    vi.resetModules()
+    window.sessionStorage.clear()
+    return import("./api")
+  }
+
+  const args = { source: "nhentai" as const, mode: "random" as const, excludeIds: [41] }
+
+  it("creates a session for the first card, then pages by cursor", async () => {
+    const api = await freshApi()
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/feed" && init?.method === "POST") {
+        return json(201, {
+          feedId: "feed-abc",
+          source: "nhentai",
+          mode: "random",
+          cards: cards(0, 1),
+          nextCursor: 1,
+          state: "ready",
+          expiresInSeconds: 1800,
+        })
+      }
+      if (url.startsWith("/api/feed/feed-abc/cards")) {
+        return json(200, {
+          cards: cards(1, 4),
+          nextCursor: 5,
+          state: "ready",
+          expiresInSeconds: 1800,
+        })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const first = await api.fetchFeedFirst(args)
+    expect(first).toEqual({ kind: "item", item: item(1) })
+    const postBody = JSON.parse(
+      (fetchMock.mock.calls[0][1] as RequestInit).body as string,
+    )
+    expect(postBody).toEqual({
+      source: "nhentai",
+      mode: "random",
+      n: 1,
+      excludeIds: [41],
+    })
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem("sauce-feed-session:nhentai:random") ??
+          "null",
+      ),
+    ).toEqual({ feedId: "feed-abc", nextCursor: 1 })
+
+    const batch = await api.fetchFeedBatch({ ...args, n: 4 })
+    expect(batch.items.map((i) => i.id)).toEqual([2, 3, 4, 5])
+    expect(batch.state).toBe("ready")
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/api/feed/feed-abc/cards?after=0&n=4",
+    )
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem("sauce-feed-session:nhentai:random") ??
+          "null",
+      ),
+    ).toEqual({ feedId: "feed-abc", nextCursor: 5 })
+  })
+
+  it("recreates once on 410, seeded with excludeIds, keeping the page", async () => {
+    const api = await freshApi()
+    window.sessionStorage.setItem(
+      "sauce-feed-session:nhentai:random",
+      JSON.stringify({ feedId: "stale", nextCursor: 9 }),
+    )
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/feed/stale/cards")) {
+        return json(410, {
+          detail: "Feed session expired.",
+          code: "feed_session_expired",
+        })
+      }
+      if (url === "/api/feed" && init?.method === "POST") {
+        return json(201, {
+          feedId: "fresh",
+          source: "nhentai",
+          mode: "random",
+          cards: cards(0, 2),
+          nextCursor: 2,
+          state: "ready",
+          expiresInSeconds: 1800,
+        })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const batch = await api.fetchFeedBatch({
+      ...args,
+      excludeIds: [41, 1, 2],
+      n: 2,
+    })
+    expect(batch.items.map((i) => i.id)).toEqual([1, 2])
+    const postBody = JSON.parse(
+      (fetchMock.mock.calls[1][1] as RequestInit).body as string,
+    )
+    expect(postBody.excludeIds).toEqual([41, 1, 2])
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem("sauce-feed-session:nhentai:random") ??
+          "null",
+      ),
+    ).toEqual({ feedId: "fresh", nextCursor: 2 })
+  })
+
+  it("POST 503 (kill switch) falls back to legacy for the page load", async () => {
+    const api = await freshApi()
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      urls.push(url)
+      if (url === "/api/feed") return json(503, { detail: "disabled" })
+      if (url.startsWith("/api/sauce/next")) return json(200, item(7))
+      if (url.startsWith("/api/sauce/batch")) {
+        return json(200, { items: [item(8), item(9)], errors: 0 })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(api.fetchFeedFirst(args)).resolves.toEqual({
+      kind: "item",
+      item: item(7),
+    })
+    const batch = await api.fetchFeedBatch({ ...args, n: 2 })
+    expect(batch.items.map((i) => i.id)).toEqual([8, 9])
+    expect(batch.state).toBe("ready")
+    // Only one POST attempt: sessions stay disabled this page load.
+    expect(urls.filter((u) => u === "/api/feed")).toHaveLength(1)
+  })
+
+  it("POST 404 (old server) falls back to legacy batch", async () => {
+    const api = await freshApi()
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/feed") return json(404, { detail: "not found" })
+      if (url.startsWith("/api/sauce/batch")) {
+        return json(200, { items: [item(3)], errors: 0 })
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+    const batch = await api.fetchFeedBatch({ ...args, n: 1 })
+    expect(batch.items.map((i) => i.id)).toEqual([3])
+  })
+
+  it("a network failure on create falls back once, sessions stay enabled", async () => {
+    const api = await freshApi()
+    let posts = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/feed" && init?.method === "POST") {
+        posts += 1
+        if (posts === 1) throw new TypeError("fetch failed")
+        return json(201, {
+          feedId: "later",
+          source: "nhentai",
+          mode: "random",
+          cards: cards(0, 1),
+          nextCursor: 1,
+          state: "ready",
+          expiresInSeconds: 1800,
+        })
+      }
+      if (url.startsWith("/api/sauce/next")) return json(200, item(7))
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+    await expect(api.fetchFeedFirst(args)).resolves.toEqual({
+      kind: "item",
+      item: item(7),
+    })
+    await expect(api.fetchFeedFirst(args)).resolves.toEqual({
+      kind: "item",
+      item: item(1),
+    })
+    expect(posts).toBe(2)
+  })
+
+  it("waiting pages carry retryAfterSeconds; exhausted clears the session", async () => {
+    const api = await freshApi()
+    window.sessionStorage.setItem(
+      "sauce-feed-session:nhentai:random",
+      JSON.stringify({ feedId: "live", nextCursor: 3 }),
+    )
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        json(200, {
+          cards: [],
+          nextCursor: 3,
+          state: "waiting",
+          expiresInSeconds: 1800,
+          retryAfterSeconds: 9,
+        }),
+      )
+      .mockResolvedValueOnce(
+        json(200, {
+          cards: [],
+          nextCursor: 3,
+          state: "exhausted",
+          expiresInSeconds: 1800,
+        }),
+      )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const waiting = await api.fetchFeedBatch({ ...args, n: 4 })
+    expect(waiting).toEqual({ items: [], state: "waiting", retryAfterSeconds: 9 })
+    const exhausted = await api.fetchFeedFirst(args)
+    expect(exhausted).toEqual({ kind: "exhausted" })
+    // Retry must create fresh, not re-page the drained session.
+    expect(
+      window.sessionStorage.getItem("sauce-feed-session:nhentai:random"),
+    ).toBeNull()
+  })
+
+  it("an empty waiting first page maps to the waiting result", async () => {
+    const api = await freshApi()
+    const fetchMock = vi.fn(async () =>
+      json(201, {
+        feedId: "busy",
+        source: "nhentai",
+        mode: "random",
+        cards: [],
+        nextCursor: 0,
+        state: "waiting",
+        expiresInSeconds: 1800,
+        retryAfterSeconds: 6,
+      }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    await expect(api.fetchFeedFirst(args)).resolves.toEqual({
+      kind: "waiting",
+      seconds: 6,
+    })
+  })
+})

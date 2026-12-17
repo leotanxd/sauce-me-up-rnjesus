@@ -193,27 +193,65 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
         : slide.src
   const underSrc = slide.phase === "sliding" ? slide.outgoing : null
   const animDir: 0 | 1 | -1 = slide.phase === "sliding" ? slide.dir : 0
-  // Thumbnail while blurred (optimization slice 3): the first page
-  // renders the small cover thumbnail until reveal; the full image
-  // preloads+decodes after a short dwell on the active card so
-  // reveal swaps without a flash, while fast scrolling past a card
-  // never downloads the full page. Strip/zoom/paging always use
-  // the full image (pageIdx > 0 or unblurred → shownSrc).
-  const thumbSrc =
-    blurred &&
-    pageIdx === 0 &&
-    sauce.thumbnailUrl &&
-    shownSrc === sauce.firstImageUrl
-      ? sauce.thumbnailUrl
+  // Image variants (image-pipeline slice): when the server mints
+  // them, the blurred cover renders the pre-blurred blurUrl (no
+  // CSS filter — the clear image never reaches the client while
+  // blurred) and the revealed cover renders cardUrl immediately,
+  // swapping to the full firstImageUrl once it is loaded+decoded.
+  // Absent variants keep the previous behaviour exactly: thumbnail
+  // while blurred, full image on reveal. Fallback chain on error:
+  // variant -> direct thumbnail/full -> error panel (handleImgError
+  // below). Strip/paging always use the full image.
+  const [failedVariantSrc, setFailedVariantSrc] = useState<string | null>(
+    null,
+  )
+  const [fullReadyFor, setFullReadyFor] = useState<string | null>(null)
+  const isCover =
+    pageIdx === 0 && shownSrc !== null && shownSrc === sauce.firstImageUrl
+  const blurVariant =
+    isCover && sauce.blurUrl && failedVariantSrc !== sauce.blurUrl
+      ? sauce.blurUrl
       : null
-  const displaySrc = thumbSrc ?? shownSrc
+  const cardVariant =
+    isCover && sauce.cardUrl && failedVariantSrc !== sauce.cardUrl
+      ? sauce.cardUrl
+      : null
+  const thumbSrc =
+    blurred && isCover ? (blurVariant ?? sauce.thumbnailUrl ?? null) : null
+  const revealedVariant =
+    !blurred && cardVariant && fullReadyFor !== sauce.firstImageUrl
+      ? cardVariant
+      : null
+  const displaySrc = thumbSrc ?? revealedVariant ?? shownSrc
+  const variantSrc = blurred ? blurVariant : revealedVariant
+  const displayIsVariant = variantSrc !== null && displaySrc === variantSrc
+  const displayIsPreBlurred =
+    blurred && blurVariant !== null && displaySrc === blurVariant
+  // Full-image preload: after a short dwell while blurred (fast
+  // scrolling past a card never downloads the full page; reveal
+  // then swaps without a flash), immediately when revealed onto
+  // the card variant so the swap to full lands as soon as it can.
   useEffect(() => {
-    if (!isActive || !thumbSrc || !sauce.firstImageUrl) return
-    const timer = window.setTimeout(() => {
-      void waitForImage(sauce.firstImageUrl!)
-    }, 700)
-    return () => window.clearTimeout(timer)
-  }, [isActive, thumbSrc, sauce.firstImageUrl])
+    if (!isCover || !sauce.firstImageUrl) return
+    // Blurred dwell keeps the IntersectionObserver gate; the
+    // revealed card-variant swap keys off the feed's exact active
+    // index (current) so it cannot stall on observer timing.
+    const shouldLoad = revealedVariant ? current : thumbSrc && isActive
+    if (!shouldLoad) return
+    let cancelled = false
+    const timer = window.setTimeout(
+      () => {
+        void waitForImage(sauce.firstImageUrl!).then(() => {
+          if (!cancelled) setFullReadyFor(sauce.firstImageUrl)
+        })
+      },
+      blurred ? 700 : 0,
+    )
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [isActive, current, isCover, thumbSrc, revealedVariant, blurred, sauce.firstImageUrl])
   // Bookkeeping, not state encoding: the latest gate's token (the
   // staleness guard the reducer checks on COMMIT, and the fallback
   // timer checks before dispatching) and the pageIdx the gate last
@@ -290,11 +328,21 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
   // feed-level error bar sets the same precedent).
   const [imgError, setImgError] = useState(false)
   const [retryNonce, setRetryNonce] = useState(0)
-  // A page change is a fresh image: any error state belongs to the
-  // page that raised it.
+  // A page/display change is a fresh image: any error state
+  // belongs to the image that raised it. (Variant -> direct
+  // fallback changes displaySrc, clearing the way for the direct
+  // attempt; only its failure raises the panel.)
   useEffect(() => {
     setImgError(false)
-  }, [shownSrc])
+  }, [displaySrc])
+
+  const handleImgError = () => {
+    if (displayIsVariant && displaySrc) {
+      setFailedVariantSrc(displaySrc)
+      return
+    }
+    setImgError(true)
+  }
 
   const retryImage = () => {
     setImgError(false)
@@ -327,10 +375,10 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
   }
 
   useEffect(() => {
-    // While the thumbnail is displayed, measuring the full page
-    // would download it and defeat the slice; strip detection
-    // runs once the full image is shown (reveal/page turn).
-    if (!shownSrc || thumbSrc) return
+    // While a thumbnail/variant is displayed, measuring the full
+    // page would download it and defeat the slice; strip
+    // detection runs once the full image is shown.
+    if (!shownSrc || thumbSrc || revealedVariant) return
     let cancelled = false
     void loadImageMeta(shownSrc).then((meta) => {
       if (!cancelled) setShownMeta(meta)
@@ -338,13 +386,13 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
     return () => {
       cancelled = true
     }
-  }, [shownSrc, thumbSrc])
+  }, [shownSrc, thumbSrc, revealedVariant])
 
   // Backstop: the shown <img> itself reports its natural size on
   // load. Covers the Retry remount (same src, fresh element),
   // where the effect above does not re-run.
   const onShownImgLoad = (e: ReactSyntheticEvent<HTMLImageElement>) => {
-    if (thumbSrc) return
+    if (thumbSrc || revealedVariant) return
     const img = e.currentTarget
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       setShownMeta({ width: img.naturalWidth, height: img.naturalHeight })
@@ -539,8 +587,8 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
                 decoding="async"
                 fetchPriority={priority === "high" || (!priority && isActive) ? "high" : undefined}
                 onLoad={onShownImgLoad}
-                onError={() => setImgError(true)}
-                className={`sauce-img ${blurred ? "is-blurred" : "is-clear"} absolute inset-0 h-full w-full object-contain select-none`}
+                onError={handleImgError}
+                className={`sauce-img ${blurred ? (displayIsPreBlurred ? "is-blurred-pre" : "is-blurred") : "is-clear"} absolute inset-0 h-full w-full object-contain select-none`}
               />
             </div>
           )}

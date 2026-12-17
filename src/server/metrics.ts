@@ -86,6 +86,19 @@ function initialCounters(): Record<string, number> {
   counters["hanime.index_loads"] = 0;
   counters["hanime.catalogue_size"] = 0;
   counters["hanime.picks.served"] = 0;
+  for (const mode of POOL_MODES) {
+    counters[`catalogue.size.${mode}`] = 0;
+    counters[`catalogue.sampler_calls.${mode}`] = 0;
+    counters[`catalogue.served.${mode}`] = 0;
+    counters[`catalogue.fallback.${mode}`] = 0;
+  }
+  counters["catalogue.evicted_not_found"] = 0;
+  counters["catalogue.empty_pages"] = 0;
+  counters["feed.sessions.created"] = 0;
+  counters["feed.sessions.evicted"] = 0;
+  counters["feed.sessions.expired"] = 0;
+  counters["feed.pages.served"] = 0;
+  counters["feed.refill.errors"] = 0;
   return counters;
 }
 
@@ -176,6 +189,50 @@ export class Metrics {
   hanimePickServed(count = 1): void {
     this.#counters["hanime.picks.served"] =
       (this.#counters["hanime.picks.served"] ?? 0) + count;
+  }
+
+  catalogueSize(mode: string, size: number): void {
+    this.#counters[`catalogue.size.${mode}`] = size;
+  }
+
+  catalogueSamplerCall(mode: string): void {
+    this.#incr(`catalogue.sampler_calls.${mode}`);
+  }
+
+  catalogueServed(mode: string): void {
+    this.#incr(`catalogue.served.${mode}`);
+  }
+
+  catalogueFallback(mode: string): void {
+    this.#incr(`catalogue.fallback.${mode}`);
+  }
+
+  catalogueEvictedNotFound(): void {
+    this.#incr("catalogue.evicted_not_found");
+  }
+
+  catalogueEmptyPage(): void {
+    this.#incr("catalogue.empty_pages");
+  }
+
+  feedSessionCreated(): void {
+    this.#incr("feed.sessions.created");
+  }
+
+  feedSessionEvicted(): void {
+    this.#incr("feed.sessions.evicted");
+  }
+
+  feedSessionExpired(): void {
+    this.#incr("feed.sessions.expired");
+  }
+
+  feedPageServed(): void {
+    this.#incr("feed.pages.served");
+  }
+
+  feedRefillError(): void {
+    this.#incr("feed.refill.errors");
   }
 
   observeBatchDuration(seconds: number): void {

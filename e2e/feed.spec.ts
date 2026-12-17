@@ -249,7 +249,75 @@ test("history trim keeps snap position after 55 cards", async ({ page }) => {
   // Trimmed to HISTORY_KEEP behind: index pinned near 50, DOM
   // bounded, card on screen painted (no jump to a blank slot).
   expect(result.index).toBeLessThanOrEqual(51);
-  expect(result.slots).toBeLessThanOrEqual(56);
+  expect(result.slots).toBeLessThanOrEqual(60); // 50 history + fling buffer 8 + active/placeholder
   expect(result.imgReady).toBe(true);
   expect(result.number).toMatch(/#\d+/);
+});
+
+test("feed refill requests stay within the adaptive buffer cap", async ({
+  page,
+}) => {
+  // Record requested page sizes across both transports: session
+  // create/page (POST body / ?n=) and legacy batch (?n=).
+  const sizes: number[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/feed" && request.method() === "POST") {
+      const body = request.postDataJSON() as { n?: number } | null;
+      if (typeof body?.n === "number") sizes.push(body.n);
+    } else if (
+      /^\/api\/feed\/[^/]+\/cards$/.test(url.pathname) ||
+      url.pathname === "/api/sauce/batch"
+    ) {
+      const n = Number(url.searchParams.get("n"));
+      if (Number.isFinite(n)) sizes.push(n);
+    }
+    await route.continue();
+  });
+  await gotoFeed(page);
+  // Initial fill: first card single + buffer refill to target 4.
+  await expect.poll(() => Math.max(...sizes, 0)).toBeGreaterThanOrEqual(4);
+  for (let i = 0; i < 3; i++) {
+    const before = await cardNumber(currentCard(page));
+    await page.evaluate(() => {
+      const main = document.querySelector("main");
+      if (main) main.scrollTop += main.clientHeight;
+    });
+    await expect
+      .poll(async () => cardNumber(currentCard(page)))
+      .not.toBe(before);
+  }
+  expect(sizes.length).toBeGreaterThan(0);
+  // Fling tier is 8, inside the server batch cap of 10: no refill
+  // request may ever exceed it.
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(8);
+});
+
+test("Data Saver caps the buffer target at 2", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window.navigator, "connection", {
+      value: { saveData: true, effectiveType: "4g" },
+      configurable: true,
+    });
+  });
+  const sizes: number[] = [];
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/feed" && request.method() === "POST") {
+      const body = request.postDataJSON() as { n?: number } | null;
+      if (typeof body?.n === "number") sizes.push(body.n);
+    } else if (
+      /^\/api\/feed\/[^/]+\/cards$/.test(url.pathname) ||
+      url.pathname === "/api/sauce/batch"
+    ) {
+      const n = Number(url.searchParams.get("n"));
+      if (Number.isFinite(n)) sizes.push(n);
+    }
+    await route.continue();
+  });
+  await gotoFeed(page);
+  await expect.poll(() => sizes).toContain(2);
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(2);
 });

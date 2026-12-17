@@ -13,11 +13,12 @@ import {
 } from "../src/server/upstream/http-client.js";
 import { SearchPool } from "../src/server/upstream/pools.js";
 import { HanimePicker } from "../src/server/upstream/hanime.js";
+import { CatalogueIndex } from "../src/server/upstream/catalogue-index.js";
 
 const APP_PORT = Number(process.env.E2E_APP_PORT ?? "8901");
 const IMG_PORT = Number(process.env.E2E_IMG_PORT ?? "8902");
 const PAGE_SIZE = 25;
-const NUM_PAGES = 20;
+const NUM_PAGES = 400; // 10k stub galleries: feed sessions prefill 12/channel
 const FIRST_ID = 101;
 let failSearch = process.env.E2E_FAIL_SEARCH === "1";
 let failHanime = process.env.E2E_FAIL_HANIME === "1";
@@ -37,6 +38,9 @@ function searchItem(galleryId: number): Record<string, unknown> {
     media_id: String(mediaDir(galleryId)),
     english_title: `Stub Gallery ${galleryId}`,
     thumbnail: `galleries/${mediaDir(galleryId)}/thumb.jpg`,
+    // Cover in the search payload: the catalogue index serves
+    // revealed cards from it before lazy detail loads.
+    cover: `galleries/${mediaDir(galleryId)}/cover.jpg`,
   };
 }
 
@@ -230,10 +234,12 @@ const http = new JsonHttpClient({
   budgetBurst: 10_000,
   logger: silentLogger,
 });
+const catalogue = new CatalogueIndex(http, { logger: silentLogger });
 const client = new NhentaiClient({
   http,
   media: new MediaUrlBuilder(http),
   pool: new SearchPool(http, { logger: silentLogger }),
+  catalogue,
 });
 class HanimeStubTransport implements UpstreamTransport {
   async get(url: string): Promise<TransportResponse> {
@@ -283,6 +289,7 @@ hanimePickerRef = hanimePicker;
 const app = createApp({
   hanimePicker,
   client,
+  catalogue,
   settings: {
     // Test-only: the dev-frontend smoke runs Vite on an alternate
     // loopback port, whose origin must be CORS-allowed explicitly.
