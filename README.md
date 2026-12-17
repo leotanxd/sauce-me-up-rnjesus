@@ -11,6 +11,8 @@ setup, no tracking, and leaves no individual page traces on your browser history
 
 **[https://sauce-me-up-rnjesus.onrender.com](https://sauce-me-up-rnjesus.onrender.com)**
 
+Testing site: **[https://sauce-me-up-testing.onrender.com](https://sauce-me-up-testing.onrender.com)**
+
 Click the link and the feed loads right in your browser. (It's on a
 free host, so the very first load after a quiet period can take up to
 a minute while the service wakes up — the waiting animation means
