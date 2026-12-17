@@ -25,7 +25,7 @@ export default function ModeToggle({ popular, onSwitch }: Props) {
         type="button"
         onClick={() => onSwitch(false)}
         aria-pressed={!popular}
-        className={`px-7 py-4 text-base font-medium ${popular ? `${ring} text-white hover:bg-white/10` : `${ringSelected} bg-ember text-black`}`}
+        className={`px-4 py-3 sm:px-7 sm:py-4 text-base font-medium ${popular ? `${ring} text-white hover:bg-white/10` : `${ringSelected} bg-ember text-black`}`}
       >
         Random
       </button>
@@ -33,7 +33,7 @@ export default function ModeToggle({ popular, onSwitch }: Props) {
         type="button"
         onClick={() => onSwitch(true)}
         aria-pressed={popular}
-        className={`px-7 py-4 text-base font-medium ${popular ? `${ringSelected} bg-ember text-black` : `${ring} text-white hover:bg-white/10`}`}
+        className={`px-4 py-3 sm:px-7 sm:py-4 text-base font-medium ${popular ? `${ringSelected} bg-ember text-black` : `${ring} text-white hover:bg-white/10`}`}
       >
         Popular
       </button>

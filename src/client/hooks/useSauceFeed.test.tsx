@@ -495,8 +495,8 @@ describe("useSauceFeed persisted seen list", () => {
     window.dispatchEvent(new Event("pagehide"))
     const stored = JSON.parse(
       window.localStorage.getItem(SEEN_STORAGE_KEY) ?? "{}",
-    ) as { random?: number[] }
-    expect(stored.random).toEqual([1, 2, 3, 4, 5, 6])
+    ) as { nhentai?: { random?: number[] } }
+    expect(stored.nhentai?.random).toEqual([1, 2, 3, 4, 5, 6])
   })
 
   it("persists served IDs under the active mode only", async () => {
@@ -506,9 +506,9 @@ describe("useSauceFeed persisted seen list", () => {
     window.dispatchEvent(new Event("pagehide"))
     const stored = JSON.parse(
       window.localStorage.getItem(SEEN_STORAGE_KEY) ?? "{}",
-    ) as { random?: number[]; popular?: number[] }
-    expect(stored.random).toEqual([1, 2, 3, 4, 5])
-    expect(stored.popular).toEqual([])
+    ) as { nhentai?: { random?: number[]; popular?: number[] } }
+    expect(stored.nhentai?.random).toEqual([1, 2, 3, 4, 5])
+    expect(stored.nhentai?.popular).toEqual([])
   })
 
   it("keeps the modes' seen lists independent across switches", async () => {
@@ -560,5 +560,46 @@ describe("useSauceFeed persisted seen list", () => {
       getSpy.mockRestore()
       setSpy.mockRestore()
     }
+  })
+})
+
+describe("useSauceFeed source switching", () => {
+  it("switches to hanime, preserves nhentai feed on return", async () => {
+    let nhId = 1
+    let haId = 5001
+    const hanime = (id: number) => ({
+      kind: "hanime" as const,
+      source: "hanime" as const,
+      id,
+      slug: `video-${id}`,
+      title: `Video ${id}`,
+      url: `https://hanime.tv/videos/hentai/video-${id}`,
+      posterUrl: `https://img.example/${id}.jpg`,
+      coverUrl: null,
+      brand: null,
+      tags: [],
+      views: 10,
+      likes: 1,
+    })
+    mockNext.mockImplementation(async (_mode, _signal, source) =>
+      source === "hanime" ? hanime(haId++) : sauce(nhId++),
+    )
+    mockBatch.mockImplementation(async (n = 5, _mode, _signal, source) =>
+      Array.from({ length: n }, () =>
+        source === "hanime" ? hanime(haId++) : sauce(nhId++),
+      ),
+    )
+    render(<Harness />)
+    await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
+    const nhentaiIds = hook.items.map((s) => s.id)
+    act(() => hook.switchSource("hanime"))
+    await waitFor(() => expect(hook.items).toHaveLength(1 + BUFFER_TARGET))
+    expect(hook.source).toBe("hanime")
+    expect(hook.items[0].id).toBeGreaterThanOrEqual(5001)
+    expect(window.localStorage.getItem("sauce-source")).toBe("hanime")
+    act(() => hook.switchSource("nhentai"))
+    await waitFor(() =>
+      expect(hook.items.map((s) => s.id)).toEqual(nhentaiIds),
+    )
   })
 })

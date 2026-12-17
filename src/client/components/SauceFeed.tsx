@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import SauceCard from "./SauceCard"
+import HanimeCard from "./HanimeCard"
+import SourceSwitcher from "./SourceSwitcher"
+import { isHanimeItem, type FeedSource } from "../../shared/api-types"
 import LoadingGirl from "./LoadingGirl"
 import ModeToggle from "./ModeToggle"
 import PillButton from "./ui/PillButton"
@@ -27,6 +30,9 @@ export default function SauceFeed() {
     dimmed,
     toggleDim,
     popular,
+    source,
+    switchSource,
+    prefetchSource,
     switchMode,
     prefetchMode,
     error,
@@ -60,6 +66,14 @@ export default function SauceFeed() {
   useEffect(() => {
     if (error) setAnnouncement(error)
   }, [error])
+  const firstSourceRef = useRef(true)
+  useEffect(() => {
+    if (firstSourceRef.current) {
+      firstSourceRef.current = false
+      return
+    }
+    setAnnouncement(source === "hanime" ? "hanime video feed" : "nhentai sauce feed")
+  }, [source])
   // A 503 wait announces ONCE, when it starts — ordinary prefetch
   // starts/stops are never announced (every card would chatter).
   useEffect(() => {
@@ -73,14 +87,16 @@ export default function SauceFeed() {
   // (TikTok-fast scroll Slice B). Thumbnails only; full images
   // keep SauceCard's 700 ms dwell rule.
   useEffect(() => {
+    const thumbOf = (item: (typeof items)[number]) =>
+      isHanimeItem(item)
+        ? (item.coverUrl ?? item.posterUrl)
+        : (item.thumbnailUrl ?? item.firstImageUrl)
     const buffered = items.slice(activeIndex, activeIndex + BUFFER_TARGET + 1)
     for (const item of buffered) {
-      preconnectImageOrigin(item?.thumbnailUrl ?? item?.firstImageUrl)
+      preconnectImageOrigin(thumbOf(item))
     }
     preloadThumbs(
-      items
-        .slice(activeIndex + 1, activeIndex + BUFFER_TARGET + 1)
-        .map((item) => item.thumbnailUrl ?? item.firstImageUrl),
+      items.slice(activeIndex + 1, activeIndex + BUFFER_TARGET + 1).map(thumbOf),
     )
   }, [items, activeIndex])
   const liveRegion = (
@@ -131,14 +147,38 @@ export default function SauceFeed() {
     }, 170)
   }
 
+  const handleSwitchSource = (next: FeedSource) => {
+    if (leaving) {
+      window.clearTimeout(leaveTimerRef.current)
+      setLeaving(false)
+      switchSource(next)
+      return
+    }
+    if (!items.length || next === source) {
+      switchSource(next)
+      return
+    }
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      switchSource(next)
+      return
+    }
+    prefetchSource(next)
+    setLeaving(true)
+    leaveTimerRef.current = window.setTimeout(() => {
+      setLeaving(false)
+      switchSource(next)
+    }, 170)
+  }
+
   if (!items.length) {
     return (
       <main
-        key={popular ? "popular" : "random"}
-        aria-label={popular ? "Popular sauce feed" : "Random sauce feed"}
+        key={`${source}:${popular ? "popular" : "random"}`}
+        aria-label={`${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`}
         className="feed-swap-in h-[100dvh] bg-black text-white flex flex-col items-center justify-center gap-3"
       >
         {liveRegion}
+        <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
         <ModeToggle popular={popular} onSwitch={switchMode} />
         {error ? (
           <>
@@ -148,7 +188,13 @@ export default function SauceFeed() {
             </PillButton>
           </>
         ) : (
-          <LoadingGirl label="Loading your first sauce…" />
+          <LoadingGirl
+            label={
+              source === "hanime"
+                ? "Loading your first video…"
+                : "Loading your first sauce…"
+            }
+          />
         )}
         <label className="text-sm text-neutral-500 flex items-center gap-2 py-3">
           <input
@@ -157,7 +203,7 @@ export default function SauceFeed() {
             checked={blurred}
             onChange={(e) => setBlurred(e.target.checked)}
           />
-          Blur images
+          Blur media
         </label>
       </main>
     )
@@ -179,6 +225,7 @@ export default function SauceFeed() {
     >
       {liveRegion}
       <div className={chromeClass}>
+        <SourceSwitcher source={source} onSwitch={handleSwitchSource} />
         <ModeToggle popular={popular} onSwitch={handleSwitch} />
       </div>
 
@@ -202,13 +249,13 @@ export default function SauceFeed() {
       )}
 
       <main
-        key={popular ? "popular" : "random"}
+        key={`${source}:${popular ? "popular" : "random"}`}
         ref={feedRef}
         onScroll={onFeedScroll}
         className={`sauce-feed feed-swap-in transition-[opacity,transform] duration-[160ms] ease-in ${
           leaving ? "opacity-0 translate-y-1 pointer-events-none" : ""
         }`}
-        aria-label={popular ? "Popular sauce feed" : "Random sauce feed"}
+        aria-label={`${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`}
       >
         {items.map((sauce, i) =>
           // Windowing: only the active card ±2 is mounted. Far cards
@@ -216,10 +263,26 @@ export default function SauceFeed() {
           // height/snap geometry is identical and scrolling is
           // undisturbed; a placeholder has no img, hooks, or network.
           Math.abs(i - activeIndex) > 2 ? (
-            <div key={sauce.id} className="sauce-card" aria-hidden="true" />
+            <div
+              key={`${source}:${sauce.id}`}
+              className="sauce-card"
+              aria-hidden="true"
+            />
+          ) : isHanimeItem(sauce) ? (
+            <HanimeCard
+              key={`${source}:${sauce.id}`}
+              item={sauce}
+              blurred={blurred}
+              onToggleBlur={toggleBlur}
+              dimmed={dimmed}
+              onToggleDim={toggleDim}
+              current={i === activeIndex}
+              priority={i - activeIndex <= 1 ? "high" : "low"}
+              nearActive={Math.abs(i - activeIndex) <= 1}
+            />
           ) : (
             <SauceCard
-              key={sauce.id}
+              key={`${source}:${sauce.id}`}
               sauce={sauce}
               blurred={blurred}
               onToggleBlur={toggleBlur}
@@ -249,7 +312,9 @@ export default function SauceFeed() {
               label={
                 waitSeconds !== null
                   ? `Source is busy — retrying in ~${waitSeconds}s`
-                  : "Loading next sauce…"
+                  : source === "hanime"
+                    ? "Loading next video…"
+                    : "Loading next sauce…"
               }
             />
           </div>

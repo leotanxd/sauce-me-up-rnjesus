@@ -83,6 +83,9 @@ function initialCounters(): Record<string, number> {
   counters["picks.error"] = 0;
   counters["picks.admission.accepted"] = 0;
   counters["picks.admission.rejected"] = 0;
+  counters["hanime.index_loads"] = 0;
+  counters["hanime.catalogue_size"] = 0;
+  counters["hanime.picks.served"] = 0;
   return counters;
 }
 
@@ -163,6 +166,16 @@ export class Metrics {
 
   pickAdmissionRejected(): void {
     this.#incr("picks.admission.rejected");
+  }
+
+  hanimeIndexLoaded(size: number): void {
+    this.#incr("hanime.index_loads");
+    this.#counters["hanime.catalogue_size"] = size;
+  }
+
+  hanimePickServed(count = 1): void {
+    this.#counters["hanime.picks.served"] =
+      (this.#counters["hanime.picks.served"] ?? 0) + count;
   }
 
   observeBatchDuration(seconds: number): void {

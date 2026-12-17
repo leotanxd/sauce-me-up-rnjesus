@@ -143,10 +143,10 @@ describe("SauceCard right column", () => {
     expect(source.parentElement!.className).not.toContain("bottom-16")
   })
 
-  it("keeps the header brand-only; the #number lives in the column, before the title", () => {
+  it("header is gradient-only (brand lives in source menu); #number lives in the column", () => {
     const { container } = renderCard(longTitle)
     const header = container.querySelector("header")!
-    expect(header.textContent).toContain("Sauce Me Up, RNJesus")
+    expect(header.textContent).not.toContain("Sauce Me Up")
     expect(header.textContent).not.toContain("#7")
     // Exactly one #number in the card, ahead of the title.
     expect(screen.getAllByText("#7")).toHaveLength(1)

@@ -578,9 +578,10 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
       {/* top bar — gradient backing so the text never sits bare
           over variable artwork (mirrors the caption's). Brand
           only: the sauce #number lives in the right column now. */}
-      <header className={`ui-zoom absolute top-0 inset-x-0 z-10 flex items-center px-4 pt-[max(1rem,env(safe-area-inset-top))] text-sm bg-gradient-to-b from-black/60 to-transparent ${chromeClass}`}>
-        <span className="font-semibold tracking-wide">Sauce Me Up, RNJesus</span>
-      </header>
+      <header
+        aria-hidden="true"
+        className={`absolute top-0 inset-x-0 z-10 h-20 bg-gradient-to-b from-black/60 to-transparent ${chromeClass}`}
+      />
 
       {/* Right column — ONE bottom-anchored stack at the safe-area
           corner: rail at the corner, Dim 16px above it, the title

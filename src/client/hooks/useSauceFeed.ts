@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import type { FeedMode, Sauce } from "../../shared/api-types"
+import type { FeedItem, FeedMode, FeedSource } from "../../shared/api-types"
 import { BUFFER_TARGET, HISTORY_KEEP, PREFETCH_ATTEMPTS } from "../lib/config"
 import { ApiError, fetchNextSauce, fetchSauceBatch } from "../lib/api"
 import { shouldIgnoreArrowKeys } from "../lib/keyboard"
 import { loadSeen, scheduleSaveSeen, type SeenLists } from "../lib/seenSauce"
+import { loadSource, saveSource } from "../lib/source"
 
 /**
  * The feed state machine: deep-buffer prefetching (TikTok-fast
@@ -55,10 +56,11 @@ function isAbortError(error: unknown): boolean {
 }
 
 export function useSauceFeed() {
-  const [items, setItems] = useState<Sauce[]>([])
+  const [items, setItems] = useState<FeedItem[]>([])
   const [blurred, setBlurred] = useState(true) // global toggle, on by default
   const [dimmed, setDimmed] = useState(false) // dim mode: hide all chrome
   const [popular, setPopular] = useState(false) // feed mode: random vs popular
+  const [source, setSource] = useState<FeedSource>(() => loadSource())
   const [error, setError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false) // a fetch cycle is in flight
   const [waitSeconds, setWaitSeconds] = useState<number | null>(null) // 503 wait: the auto-retry delay
@@ -81,22 +83,35 @@ export function useSauceFeed() {
   // from callbacks (retry, mode switch, the wait timer) whose
   // closures may predate the latest render, so — like popularRef —
   // the rule reads refs, never state.
-  const itemsRef = useRef<Sauce[]>([])
+  const itemsRef = useRef<FeedItem[]>([])
   const activeIndexRef = useRef(0)
   // Persisted per-mode seen lists, loaded lazily on first render;
   // seenRef starts as the initial mode's (random's) list, so IDs
   // served in earlier sessions already count as seen.
   const seenListsRef = useRef<SeenLists | null>(null)
   if (seenListsRef.current === null) seenListsRef.current = loadSeen()
-  const seenRef = useRef<Set<number>>(new Set(seenListsRef.current.random))
+  const sourceRef = useRef<FeedSource>(source)
+  const seenRef = useRef<Set<number>>(
+    new Set(seenListsRef.current[source].random),
+  )
+  // Per-source feed cache: switching source preserves items,
+  // position and mode for the session (research-source-switcher-ui).
+  const sourceCacheRef = useRef(
+    new Map<
+      FeedSource,
+      { items: FeedItem[]; activeIndex: number; popular: boolean; scrollTop: number }
+    >(),
+  )
+  const pendingScrollRef = useRef<number | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
   const popularRef = useRef(false)
   const genRef = useRef(0) // bumped on mode switch; stale cycles discard
   // The incoming mode's first single, started during the fade-out.
   const pendingModeRef = useRef<{
     popular: boolean
+    source: FeedSource
     controller: AbortController
-    promise: Promise<Sauce>
+    promise: Promise<FeedItem>
   } | null>(null)
   // History trim pending scroll compensation (Slice D): cards to
   // drop from the front, applied in a layout effect with the
@@ -110,8 +125,8 @@ export function useSauceFeed() {
 
   // Append unique sauces atomically and persist seen once.
   // Returns how many were actually appended.
-  const appendUnique = useCallback((mode: FeedMode, batch: Sauce[]): number => {
-    const fresh: Sauce[] = []
+  const appendUnique = useCallback((mode: FeedMode, batch: FeedItem[]): number => {
+    const fresh: FeedItem[] = []
     for (const s of batch) {
       if (seenRef.current.has(s.id)) continue
       seenRef.current.add(s.id)
@@ -119,7 +134,7 @@ export function useSauceFeed() {
     }
     if (fresh.length === 0) return 0
     const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
-    lists[mode] = [...seenRef.current]
+    lists[sourceRef.current][mode] = [...seenRef.current]
     scheduleSaveSeen(lists)
     const next = [...itemsRef.current, ...fresh]
     itemsRef.current = next
@@ -132,12 +147,13 @@ export function useSauceFeed() {
   // `firstSingle` is the mode-switch prefetch promise, consumed as
   // the initial card when the feed is empty. Never throws.
   const runCycle = useCallback(
-    async (gen: number, firstSingle?: Promise<Sauce>) => {
+    async (gen: number, firstSingle?: Promise<FeedItem>) => {
       const controller = new AbortController()
       const cycleId = ++cycleIdRef.current
       cycleRef.current = { id: cycleId, gen, controller }
       setLoadingMore(true)
       const mode: FeedMode = popularRef.current ? "popular" : "random"
+      const cycleSource = sourceRef.current
       try {
         let appended = 0
         if (itemsRef.current.length === 0) {
@@ -147,7 +163,7 @@ export function useSauceFeed() {
             const s =
               attempt === 0 && firstSingle
                 ? await firstSingle
-                : await fetchNextSauce(mode, controller.signal)
+                : await fetchNextSauce(mode, controller.signal, cycleSource)
             if (genRef.current !== gen || controller.signal.aborted) return
             appended = appendUnique(mode, [s])
             if (appended > 0) break
@@ -168,7 +184,7 @@ export function useSauceFeed() {
         for (let attempt = 0; attempt < PREFETCH_ATTEMPTS; attempt++) {
           const shortfall = Math.min(BUFFER_TARGET, BUFFER_TARGET - bufferAhead())
           if (shortfall <= 0) return
-          const batch = await fetchSauceBatch(shortfall, mode, controller.signal)
+          const batch = await fetchSauceBatch(shortfall, mode, controller.signal, cycleSource)
           if (genRef.current !== gen || controller.signal.aborted) return
           refillAppended += appendUnique(mode, batch)
         }
@@ -238,7 +254,7 @@ export function useSauceFeed() {
   // of the active one) is below BUFFER_TARGET — or the feed is
   // empty, when the cycle is the initial load.
   const ensurePrefetch = useCallback(
-    (firstSingle?: Promise<Sauce>) => {
+    (firstSingle?: Promise<FeedItem>) => {
       const current = cycleRef.current
       if (current && !current.controller.signal.aborted) return
       if (terminalRef.current !== null) return
@@ -261,7 +277,7 @@ export function useSauceFeed() {
   // in-flight and terminal guards make repeat firings harmless.
   useEffect(() => {
     ensurePrefetch()
-  }, [items.length, activeIndex, popular, loadingMore, ensurePrefetch])
+  }, [items.length, activeIndex, popular, source, loadingMore, ensurePrefetch])
 
   // Mounted tracking: StrictMode's simulated unmount flips this
   // false and the remount flips it back before the buffer rule
@@ -302,11 +318,15 @@ export function useSauceFeed() {
     if (pendingModeRef.current?.popular === nextPopular) return
     pendingModeRef.current?.controller.abort()
     const controller = new AbortController()
-    const promise = fetchNextSauce(nextPopular ? "popular" : "random", controller.signal)
+    const promise = fetchNextSauce(
+      nextPopular ? "popular" : "random",
+      controller.signal,
+      sourceRef.current,
+    )
     // The rejection is consumed in switchMode's cycle; swallow it
     // here so an abandoned prefetch never logs unhandled.
     promise.catch(() => {})
-    pendingModeRef.current = { popular: nextPopular, controller, promise }
+    pendingModeRef.current = { popular: nextPopular, source: sourceRef.current, controller, promise }
   }, [])
 
   const cancelModePrefetch = useCallback(() => {
@@ -328,8 +348,12 @@ export function useSauceFeed() {
       // mode's — so switching back re-applies what that mode has
       // already served, in this and earlier sessions alike.
       const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
-      lists[popularRef.current ? "popular" : "random"] = [...seenRef.current]
-      seenRef.current = new Set(lists[nextPopular ? "popular" : "random"])
+      lists[sourceRef.current][popularRef.current ? "popular" : "random"] = [
+        ...seenRef.current,
+      ]
+      seenRef.current = new Set(
+        lists[sourceRef.current][nextPopular ? "popular" : "random"],
+      )
       popularRef.current = nextPopular
       setPopular(nextPopular)
       genRef.current += 1 // invalidate any in-flight cycle
@@ -345,7 +369,8 @@ export function useSauceFeed() {
       setError(null)
       feedRef.current?.scrollTo({ top: 0 })
       const pending =
-        pendingModeRef.current?.popular === nextPopular
+        pendingModeRef.current?.popular === nextPopular &&
+        pendingModeRef.current?.source === sourceRef.current
           ? pendingModeRef.current
           : null
       if (!pending) cancelModePrefetch()
@@ -354,6 +379,95 @@ export function useSauceFeed() {
     },
     [cancelModePrefetch, clearWaitTimer, ensurePrefetch],
   )
+
+  // Start the incoming source's first fetch during the fade-out.
+  const prefetchSource = useCallback((nextSource: FeedSource) => {
+    if (nextSource === sourceRef.current) return
+    // Cached feed restores instantly; no fetch needed.
+    if ((sourceCacheRef.current.get(nextSource)?.items.length ?? 0) > 0) return
+    const cachedPopular =
+      sourceCacheRef.current.get(nextSource)?.popular ?? false
+    if (
+      pendingModeRef.current?.source === nextSource &&
+      pendingModeRef.current?.popular === cachedPopular
+    ) {
+      return
+    }
+    pendingModeRef.current?.controller.abort()
+    const controller = new AbortController()
+    const promise = fetchNextSauce(
+      cachedPopular ? "popular" : "random",
+      controller.signal,
+      nextSource,
+    )
+    promise.catch(() => {})
+    pendingModeRef.current = {
+      popular: cachedPopular,
+      source: nextSource,
+      controller,
+      promise,
+    }
+  }, [])
+
+  const switchSource = useCallback(
+    (nextSource: FeedSource) => {
+      if (nextSource === sourceRef.current) {
+        cancelModePrefetch()
+        return
+      }
+      const lists = seenListsRef.current ?? (seenListsRef.current = loadSeen())
+      lists[sourceRef.current][popularRef.current ? "popular" : "random"] = [
+        ...seenRef.current,
+      ]
+      // Preserve the outgoing feed for the session.
+      sourceCacheRef.current.set(sourceRef.current, {
+        items: itemsRef.current,
+        activeIndex: activeIndexRef.current,
+        popular: popularRef.current,
+        scrollTop: feedRef.current?.scrollTop ?? 0,
+      })
+      const cached = sourceCacheRef.current.get(nextSource)
+      const nextPopular = cached?.popular ?? false
+      sourceRef.current = nextSource
+      saveSource(nextSource)
+      setSource(nextSource)
+      popularRef.current = nextPopular
+      setPopular(nextPopular)
+      seenRef.current = new Set(
+        lists[nextSource][nextPopular ? "popular" : "random"],
+      )
+      genRef.current += 1
+      cycleRef.current?.controller.abort()
+      clearWaitTimer()
+      terminalRef.current = null
+      setWaitSeconds(null)
+      setError(null)
+      trimRef.current = 0
+      const restored = cached?.items ?? []
+      itemsRef.current = restored
+      activeIndexRef.current = cached?.activeIndex ?? 0
+      setItems(restored)
+      setActiveIndex(cached?.activeIndex ?? 0)
+      pendingScrollRef.current = cached?.scrollTop ?? 0
+      const pending =
+        pendingModeRef.current?.source === nextSource &&
+        pendingModeRef.current?.popular === nextPopular
+          ? pendingModeRef.current
+          : null
+      if (!pending) cancelModePrefetch()
+      pendingModeRef.current = null
+      if (restored.length === 0) ensurePrefetch(pending?.promise)
+    },
+    [cancelModePrefetch, clearWaitTimer, ensurePrefetch],
+  )
+
+  // Restore scroll position after a source switch renders.
+  useLayoutEffect(() => {
+    if (pendingScrollRef.current === null) return
+    const top = pendingScrollRef.current
+    pendingScrollRef.current = null
+    feedRef.current?.scrollTo({ top })
+  }, [source, items.length])
 
   const retry = useCallback(() => {
     setError(null)
@@ -451,6 +565,9 @@ export function useSauceFeed() {
     dimmed,
     toggleDim,
     popular,
+    source,
+    switchSource,
+    prefetchSource,
     switchMode,
     prefetchMode,
     cancelModePrefetch,

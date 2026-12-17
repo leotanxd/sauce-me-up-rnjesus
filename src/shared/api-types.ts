@@ -2,6 +2,9 @@
 
 export type FeedMode = "random" | "popular";
 
+/** Feed sources selectable in the top-left switcher. */
+export type FeedSource = "nhentai" | "hanime";
+
 export interface Sauce {
   id: number;
   title: string;
@@ -19,8 +22,32 @@ export interface Sauce {
 
 export type SauceOut = Sauce;
 
+/** One hanime.tv catalogue entry (catalogue-only source: poster
+ * card, tap opens the video page on hanime.tv; no in-app playback). */
+export interface HanimeItem {
+  kind: "hanime";
+  source: "hanime";
+  id: number;
+  slug: string;
+  title: string;
+  /** https://hanime.tv/videos/hentai/{slug} */
+  url: string;
+  posterUrl: string | null;
+  coverUrl: string | null;
+  brand: string | null;
+  tags: string[];
+  views: number | null;
+  likes: number | null;
+}
+
+export type FeedItem = SauceOut | HanimeItem;
+
+export function isHanimeItem(item: FeedItem): item is HanimeItem {
+  return (item as HanimeItem).kind === "hanime";
+}
+
 export interface BatchOut {
-  items: SauceOut[];
+  items: FeedItem[];
   errors: number;
 }
 

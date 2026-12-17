@@ -1,4 +1,4 @@
-import type { FeedMode, Sauce } from "../../shared/api-types"
+import type { FeedItem, FeedMode, FeedSource } from "../../shared/api-types"
 import {
   BATCH_SIZE,
   COLD_START_TIMEOUT_MS,
@@ -226,11 +226,16 @@ async function demoSauce() {
 export async function fetchNextSauce(
   mode: FeedMode = "random",
   signal?: AbortSignal,
-): Promise<Sauce> {
+  source: FeedSource = "nhentai",
+): Promise<FeedItem> {
   try {
-    const res = await apiFetch("/api/sauce/next", { mode }, signal)
+    const res = await apiFetch(
+      "/api/sauce/next",
+      source === "nhentai" ? { mode } : { mode, source },
+      signal,
+    )
     if (!res.ok) throw new ApiError(res.status, "/api/sauce/next", retryAfterSeconds(res))
-    return (await res.json()) as Sauce
+    return (await res.json()) as FeedItem
   } catch (error) {
     // An abort is the caller cancelling, not a backend failure:
     // never let the demo fallback turn it into a sauce.
@@ -253,11 +258,16 @@ export async function fetchSauceBatch(
   n = BATCH_SIZE,
   mode: FeedMode = "random",
   signal?: AbortSignal,
-): Promise<Sauce[]> {
+  source: FeedSource = "nhentai",
+): Promise<FeedItem[]> {
   try {
-    const res = await apiFetch("/api/sauce/batch", { n, mode }, signal)
+    const res = await apiFetch(
+      "/api/sauce/batch",
+      source === "nhentai" ? { n, mode } : { n, mode, source },
+      signal,
+    )
     if (!res.ok) throw new ApiError(res.status, "/api/sauce/batch", retryAfterSeconds(res))
-    const data = (await res.json()) as { items: Sauce[] }
+    const data = (await res.json()) as { items: FeedItem[] }
     return data.items
   } catch (error) {
     // Same abort guard as fetchNextSauce: a cancelled batch is

@@ -34,11 +34,13 @@ import { MediaUrlBuilder } from "./upstream/cdn.js";
 import { NhentaiClient, type UpstreamClient } from "./upstream/client.js";
 import { JsonHttpClient } from "./upstream/http-client.js";
 import { SearchPool } from "./upstream/pools.js";
+import { HanimePicker } from "./upstream/hanime.js";
 
 export interface CreateAppOptions {
   settings?: Partial<Settings>;
   client?: UpstreamClient;
   picker?: SaucePicker;
+  hanimePicker?: HanimePicker;
   metrics?: Metrics | null;
   frontendDist?: string | null;
   warmUp?: boolean;
@@ -52,6 +54,7 @@ export interface SauceApp {
   settings: Settings;
   client: UpstreamClient;
   picker: SaucePicker;
+  hanimePicker: HanimePicker;
   metrics: Metrics | null;
   warmUpPromise: Promise<void>;
   close: () => Promise<void>;
@@ -137,6 +140,30 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       clock,
     });
 
+  // Hanime catalogue source: its own JsonHttpClient so cooldown and
+  // budget are fully isolated from nhentai (research-hanime-backend).
+  const hanimePicker =
+    options.hanimePicker ??
+    new HanimePicker({
+      http: new JsonHttpClient({
+        cooldownDefaultSeconds: settings.upstreamCooldownDefaultSeconds,
+        forbiddenCooldownSeconds: settings.upstreamForbiddenCooldownSeconds,
+        budgetRatePerMinute: settings.hanimeBudgetRatePerMinute,
+        budgetBurst: settings.hanimeBudgetBurst,
+        metrics,
+        logger,
+        clock,
+      }),
+      indexUrl: settings.hanimeIndexUrl,
+      cacheTtlSeconds: settings.hanimeCacheTtlSeconds,
+      recentMax: settings.recentMax,
+      enabled: settings.hanimeEnabled,
+      upstream502Text: settings.upstream502Text,
+      metrics,
+      logger,
+      clock,
+    });
+
   const frontendDist =
     options.frontendDist === undefined
       ? process.env.FRONTEND_DIST ?? defaultFrontendDist()
@@ -213,13 +240,27 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
             }
             return;
           case "next": {
-            const mode = parseNextQuery(url.searchParams);
-            sendJson(req, res, 200, await picker.nextSingle(mode));
+            const { mode, source } = parseNextQuery(url.searchParams);
+            sendJson(
+              req,
+              res,
+              200,
+              source === "hanime"
+                ? await hanimePicker.nextSingle(mode)
+                : await picker.nextSingle(mode),
+            );
             return;
           }
           case "batch": {
-            const { n, mode } = parseBatchQuery(url.searchParams);
-            sendJson(req, res, 200, await picker.batch(n, mode));
+            const { n, mode, source } = parseBatchQuery(url.searchParams);
+            sendJson(
+              req,
+              res,
+              200,
+              source === "hanime"
+                ? await hanimePicker.batch(n, mode)
+                : await picker.batch(n, mode),
+            );
             return;
           }
           case "pages": {
@@ -302,6 +343,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       server.closeIdleConnections?.();
     });
     await client.close?.();
+    await hanimePicker.close();
   };
 
   return {
@@ -310,6 +352,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     settings,
     client,
     picker,
+    hanimePicker,
     metrics,
     warmUpPromise,
     close,

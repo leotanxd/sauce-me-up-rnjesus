@@ -12,6 +12,7 @@ import {
   type UpstreamTransport,
 } from "../src/server/upstream/http-client.js";
 import { SearchPool } from "../src/server/upstream/pools.js";
+import { HanimePicker } from "../src/server/upstream/hanime.js";
 
 const APP_PORT = Number(process.env.E2E_APP_PORT ?? "8901");
 const IMG_PORT = Number(process.env.E2E_IMG_PORT ?? "8902");
@@ -19,6 +20,8 @@ const PAGE_SIZE = 25;
 const NUM_PAGES = 20;
 const FIRST_ID = 101;
 let failSearch = process.env.E2E_FAIL_SEARCH === "1";
+let failHanime = process.env.E2E_FAIL_HANIME === "1";
+let hanimePickerRef: HanimePicker | null = null;
 
 function galleryIdForIndex(index: number): number {
   return FIRST_ID + index;
@@ -192,11 +195,26 @@ const imageServer = createServer((req, res) => {
     send(req, res, 200, Buffer.from(JSON.stringify({ fail_search: failSearch })), "application/json");
     return;
   }
+  if (url.pathname === "/__control/fail-hanime/on") {
+    failHanime = true;
+    hanimePickerRef?.clearCache();
+    send(req, res, 200, Buffer.from(JSON.stringify({ fail_hanime: failHanime })), "application/json");
+    return;
+  }
+  if (url.pathname === "/__control/fail-hanime/off") {
+    failHanime = false;
+    send(req, res, 200, Buffer.from(JSON.stringify({ fail_hanime: failHanime })), "application/json");
+    return;
+  }
   if (
     url.pathname === "/__control/state" ||
     url.pathname === "/__control/fail-search/state"
   ) {
-    send(req, res, 200, Buffer.from(JSON.stringify({ fail_search: failSearch })), "application/json");
+    send(req, res, 200, Buffer.from(JSON.stringify({ fail_search: failSearch, fail_hanime: failHanime })), "application/json");
+    return;
+  }
+  if (url.pathname.startsWith("/hanime/")) {
+    send(req, res, 200, imageFor("/thumb.jpg"), "image/png");
     return;
   }
   if (url.pathname.startsWith("/galleries/")) {
@@ -217,7 +235,53 @@ const client = new NhentaiClient({
   media: new MediaUrlBuilder(http),
   pool: new SearchPool(http, { logger: silentLogger }),
 });
+class HanimeStubTransport implements UpstreamTransport {
+  async get(url: string): Promise<TransportResponse> {
+    if (url.includes("search_hvs")) {
+      if (failHanime)
+        return {
+          statusCode: 404,
+          headers: {},
+          content: new TextEncoder().encode("stub: hanime index down"),
+        };
+      const data = Array.from({ length: 60 }, (_unused, index) => {
+        const id = 5001 + index;
+        return {
+          id,
+          name: `Stub Video ${id} Extra Words Here`,
+          slug: `stub-video-${id}`,
+          views: 1_000_000 - index * 1000,
+          likes: 500 - index,
+          poster_url: `http://127.0.0.1:${IMG_PORT}/hanime/${id}-poster.jpg`,
+          cover_url: `http://127.0.0.1:${IMG_PORT}/hanime/${id}-cover.jpg`,
+          brand: "Stub Studio",
+          tags: ["stub", "test"],
+        };
+      });
+      return jsonResponse({ data });
+    }
+    return {
+      statusCode: 404,
+      headers: {},
+      content: new TextEncoder().encode("not found"),
+    };
+  }
+}
+
+const hanimePicker = new HanimePicker({
+  http: new JsonHttpClient({
+    transport: new HanimeStubTransport(),
+    budgetRatePerMinute: 100_000,
+    budgetBurst: 10_000,
+    logger: silentLogger,
+  }),
+  indexUrl: "https://guest.freeanimehentai.net/api/v11/search_hvs",
+  logger: silentLogger,
+});
+
+hanimePickerRef = hanimePicker;
 const app = createApp({
+  hanimePicker,
   client,
   settings: {
     // Test-only: the dev-frontend smoke runs Vite on an alternate

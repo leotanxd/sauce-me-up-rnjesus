@@ -13,30 +13,32 @@ beforeEach(() => {
   window.localStorage.clear()
 })
 
+const lists = (random: number[] = [], popular: number[] = []) => ({
+  nhentai: { random, popular },
+  hanime: { random: [] as number[], popular: [] as number[] },
+})
+
 describe("seenSauce persistence", () => {
   it("round-trips both modes through localStorage", () => {
-    saveSeen({ random: [1, 2, 3], popular: [9, 8] })
-    expect(loadSeen()).toEqual({ random: [1, 2, 3], popular: [9, 8] })
+    saveSeen(lists([1, 2, 3], [9, 8]))
+    expect(loadSeen()).toEqual(lists([1, 2, 3], [9, 8]))
     const raw = window.localStorage.getItem(SEEN_STORAGE_KEY)
     expect(raw).not.toBeNull()
-    expect(JSON.parse(raw as string)).toEqual({
-      random: [1, 2, 3],
-      popular: [9, 8],
-    })
+    expect(JSON.parse(raw as string)).toEqual(lists([1, 2, 3], [9, 8]))
   })
 
   it("returns empty lists when nothing was stored", () => {
-    expect(loadSeen()).toEqual({ random: [], popular: [] })
+    expect(loadSeen()).toEqual(lists())
   })
 
   it("treats corrupt JSON as empty", () => {
     window.localStorage.setItem(SEEN_STORAGE_KEY, "{not json")
-    expect(loadSeen()).toEqual({ random: [], popular: [] })
+    expect(loadSeen()).toEqual(lists())
   })
 
   it("treats a non-object payload as empty", () => {
     window.localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify([1, 2, 3]))
-    expect(loadSeen()).toEqual({ random: [], popular: [] })
+    expect(loadSeen()).toEqual(lists())
   })
 
   it("drops non-numeric and implausible entries, keeps valid IDs", () => {
@@ -47,7 +49,7 @@ describe("seenSauce persistence", () => {
         popular: "not-an-array",
       }),
     )
-    expect(loadSeen()).toEqual({ random: [1, 5], popular: [] })
+    expect(loadSeen()).toEqual(lists([1, 5], []))
   })
 
   it("dedupes stored IDs, preserving first-seen order", () => {
@@ -55,22 +57,22 @@ describe("seenSauce persistence", () => {
       SEEN_STORAGE_KEY,
       JSON.stringify({ random: [7, 7, 8, 7], popular: [] }),
     )
-    expect(loadSeen().random).toEqual([7, 8])
+    expect(loadSeen().nhentai.random).toEqual([7, 8])
   })
 
   it("keeps the two modes independent", () => {
-    saveSeen({ random: [1], popular: [] })
-    saveSeen({ random: [1], popular: [2] })
-    expect(loadSeen()).toEqual({ random: [1], popular: [2] })
+    saveSeen(lists([1], []))
+    saveSeen(lists([1], [2]))
+    expect(loadSeen()).toEqual(lists([1], [2]))
   })
 
   it("caps each mode at SEEN_CAP, keeping the most recent IDs", () => {
     const ids = Array.from({ length: SEEN_CAP + 10 }, (_, i) => i + 1)
-    saveSeen({ random: ids, popular: [] })
+    saveSeen(lists(ids, []))
     const loaded = loadSeen()
-    expect(loaded.random).toHaveLength(SEEN_CAP)
-    expect(loaded.random[0]).toBe(11) // the oldest 10 rolled off
-    expect(loaded.random.at(-1)).toBe(SEEN_CAP + 10)
+    expect(loaded.nhentai.random).toHaveLength(SEEN_CAP)
+    expect(loaded.nhentai.random[0]).toBe(11) // the oldest 10 rolled off
+    expect(loaded.nhentai.random.at(-1)).toBe(SEEN_CAP + 10)
   })
 
   it("capSeen trims a long list to its newest SEEN_CAP entries", () => {
@@ -89,12 +91,31 @@ describe("seenSauce persistence", () => {
       throw new Error("storage disabled")
     }
     try {
-      expect(loadSeen()).toEqual({ random: [], popular: [] })
-      expect(() => saveSeen({ random: [1], popular: [] })).not.toThrow()
+      expect(loadSeen()).toEqual(lists())
+      expect(() => saveSeen(lists([1], []))).not.toThrow()
     } finally {
       window.localStorage.getItem = getItem
       window.localStorage.setItem = setItem
     }
+  })
+})
+
+describe("seenSauce v2 sources", () => {
+  it("migrates v1 {random,popular} into nhentai", () => {
+    window.localStorage.setItem(
+      SEEN_STORAGE_KEY,
+      JSON.stringify({ random: [3, 4], popular: [5] }),
+    )
+    expect(loadSeen()).toEqual(lists([3, 4], [5]))
+  })
+
+  it("keeps sources independent", () => {
+    const seen = lists([1], [])
+    seen.hanime.random = [1, 2]
+    saveSeen(seen)
+    const loaded = loadSeen()
+    expect(loaded.nhentai.random).toEqual([1])
+    expect(loaded.hanime.random).toEqual([1, 2])
   })
 })
 
@@ -106,17 +127,17 @@ describe("scheduleSaveSeen debounce", () => {
 
   it("coalesces writes and flushes on pagehide", () => {
     vi.useFakeTimers()
-    scheduleSaveSeen({ random: [1], popular: [] })
-    scheduleSaveSeen({ random: [1, 2], popular: [] })
+    scheduleSaveSeen(lists([1], []))
+    scheduleSaveSeen(lists([1, 2], []))
     expect(window.localStorage.getItem(SEEN_STORAGE_KEY)).toBeNull()
     window.dispatchEvent(new Event("pagehide"))
-    expect(loadSeen()).toEqual({ random: [1, 2], popular: [] })
+    expect(loadSeen()).toEqual(lists([1, 2], []))
   })
 
   it("writes after the debounce window", () => {
     vi.useFakeTimers()
-    scheduleSaveSeen({ random: [7], popular: [] })
+    scheduleSaveSeen(lists([7], []))
     vi.advanceTimersByTime(500)
-    expect(loadSeen()).toEqual({ random: [7], popular: [] })
+    expect(loadSeen()).toEqual(lists([7], []))
   })
 })

@@ -270,7 +270,7 @@ describe("SauceFeed mode-switch fade", () => {
       vi.advanceTimersByTime(100)
     })
     expect(document.querySelectorAll(CARD_SELECTOR).length).toBeGreaterThan(0)
-    expect(mockNext).toHaveBeenCalledWith("popular", expect.any(AbortSignal))
+    expect(mockNext).toHaveBeenCalledWith("popular", expect.any(AbortSignal), "nhentai")
     const popularCalls = mockNext.mock.calls.filter(([mode]) => mode === "popular").length
 
     // The fade elapses: the switch lands and consumes the
@@ -357,9 +357,9 @@ describe("SauceFeed UI zoom inventory", () => {
     const { container } = render(<SauceFeed />)
     await waitFor(() => expect(dimOffButtons()).toHaveLength(3))
 
-    // The toggle + two groups per mounted card (header bar and
-    // right column); the settled feed mounts three cards.
-    expect(container.querySelectorAll(".ui-zoom")).toHaveLength(7)
+    // Source switcher + mode toggle + one column group per
+    // mounted card; the settled feed mounts three cards.
+    expect(container.querySelectorAll(".ui-zoom")).toHaveLength(5)
 
     // The toggle group carries both mode buttons.
     const toggle = screen.getByRole("group", { name: "Feed mode" })
@@ -367,13 +367,11 @@ describe("SauceFeed UI zoom inventory", () => {
     expect(toggle.contains(screen.getByRole("button", { name: "Random" }))).toBe(true)
     expect(toggle.contains(screen.getByRole("button", { name: "Popular" }))).toBe(true)
 
-    // The first card holds exactly two zoom groups: its header bar
-    // (brand only) and its right column. The image side (tap
-    // layer, zoom surface) stays unscaled.
+    // The first card holds exactly one zoom group: its right
+    // column (brand moved into the source-switcher menu). The
+    // image side (tap layer, zoom surface) stays unscaled.
     const firstCard = container.querySelector("article")
-    expect(firstCard?.querySelectorAll(".ui-zoom")).toHaveLength(2)
-    const header = firstCard?.querySelector("header.ui-zoom")
-    expect(header?.textContent).toContain("Sauce Me Up, RNJesus")
+    expect(firstCard?.querySelectorAll(".ui-zoom")).toHaveLength(1)
 
     // The column carries the #number, the title, the page-count
     // line, Dim, and the rail.

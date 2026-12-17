@@ -1,4 +1,4 @@
-import type { FeedMode } from "../../shared/api-types"
+import type { FeedMode, FeedSource } from "../../shared/api-types"
 
 /**
  * The client's persistent seen memory: the gallery IDs this browser
@@ -21,12 +21,16 @@ export const SEEN_STORAGE_KEY = "sauce-seen-ids"
 /** Per-mode memory horizon (Leo's choice, 2026-11-25). */
 export const SEEN_CAP = 500
 
-export type SeenLists = Record<FeedMode, number[]>
+export type SeenLists = Record<FeedSource, Record<FeedMode, number[]>>
 
 const MODES: FeedMode[] = ["random", "popular"]
+const SOURCES: FeedSource[] = ["nhentai", "hanime"]
 
 function emptySeen(): SeenLists {
-  return { random: [], popular: [] }
+  return {
+    nhentai: { random: [], popular: [] },
+    hanime: { random: [], popular: [] },
+  }
 }
 
 /** Keep only plausible gallery IDs (positive integers), deduped,
@@ -65,13 +69,28 @@ export function loadSeen(): SeenLists {
     if (typeof parsed !== "object" || parsed === null) return emptySeen()
     const record = parsed as Record<string, unknown>
     const lists = emptySeen()
-    for (const mode of MODES) {
-      lists[mode] = capSeen(sanitizeIds(record[mode]))
+    // v1 shape was {random, popular} (nhentai only); v2 nests by
+    // source. Migrate v1 into nhentai so history is not lost.
+    const isV1 = MODES.some((mode) => Array.isArray(record[mode]))
+    for (const source of SOURCES) {
+      const bucket =
+        source === "nhentai" && isV1
+          ? record
+          : isRecordLike(record[source])
+            ? (record[source] as Record<string, unknown>)
+            : {}
+      for (const mode of MODES) {
+        lists[source][mode] = capSeen(sanitizeIds(bucket[mode]))
+      }
     }
     return lists
   } catch {
     return emptySeen()
   }
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 let pendingSeen: SeenLists | null = null
@@ -107,8 +126,14 @@ export function flushSeen(): void {
 export function saveSeen(seen: SeenLists): void {
   try {
     const capped: SeenLists = {
-      random: capSeen(seen.random),
-      popular: capSeen(seen.popular),
+      nhentai: {
+        random: capSeen(seen.nhentai.random),
+        popular: capSeen(seen.nhentai.popular),
+      },
+      hanime: {
+        random: capSeen(seen.hanime.random),
+        popular: capSeen(seen.hanime.popular),
+      },
     }
     window.localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify(capped))
   } catch {

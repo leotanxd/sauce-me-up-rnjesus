@@ -1,6 +1,7 @@
 /** Constants shared by client and server. */
 
 export const FEED_MODES = ["random", "popular"] as const;
+export const FEED_SOURCES = ["nhentai", "hanime"] as const;
 export const DEFAULT_BATCH_SIZE = 5;
 export const MIN_BATCH_SIZE = 1;
 export const MAX_BATCH_SIZE = 10;

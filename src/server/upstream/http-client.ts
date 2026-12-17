@@ -241,6 +241,7 @@ export class JsonHttpClient {
     if (url.includes("/api/v2/search")) return "search";
     if (url.includes("/api/v2/galleries/")) return "detail";
     if (url.includes("/api/v2/cdn")) return "cdn";
+    if (url.includes("search_hvs")) return "hanime-index";
     return "other";
   }
 

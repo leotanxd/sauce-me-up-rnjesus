@@ -20,6 +20,14 @@ export interface Settings {
   warmUpDeadlineSeconds: number;
   corsOrigins: readonly string[];
   upstream502Text: string;
+  /** Hanime catalogue source (testing): kill switch, index URL,
+   * cache TTL, and its OWN upstream budget — fully isolated from
+   * the nhentai budget/cooldown. */
+  hanimeEnabled: boolean;
+  hanimeIndexUrl: string;
+  hanimeCacheTtlSeconds: number;
+  hanimeBudgetRatePerMinute: number | null;
+  hanimeBudgetBurst: number;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
@@ -42,6 +50,11 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   warmUpDeadlineSeconds: 10,
   corsOrigins: ["http://localhost:5173", "http://127.0.0.1:5173"],
   upstream502Text: "Upstream request failed. Please retry.",
+  hanimeEnabled: true,
+  hanimeIndexUrl: "https://guest.freeanimehentai.net/api/v11/search_hvs",
+  hanimeCacheTtlSeconds: 3600,
+  hanimeBudgetRatePerMinute: 20,
+  hanimeBudgetBurst: 5,
 });
 
 export function createSettings(overrides: Partial<Settings> = {}): Settings {
