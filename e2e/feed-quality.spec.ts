@@ -212,3 +212,33 @@ test("top bar fits 360px and 320px without overlap", async ({ page }) => {
     }
   }
 });
+
+test("nhentai source button shares center axis with heart and dim", async ({
+  page,
+}) => {
+  await stubFeed(page);
+  for (const viewport of [
+    { width: 360, height: 700 },
+    { width: 1280, height: 800 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await gotoFeed(page);
+    const card = page.locator("article:not([aria-hidden])").first();
+    const boxes = await Promise.all(
+      [
+        card.getByRole("button", { name: /^Like #/ }),
+        card.getByRole("button", { name: /^Dim:/ }),
+        card.getByRole("link", { name: /Source \(opens/ }),
+      ].map((locator) => locator.boundingBox()),
+    );
+    const [heart, dim, source] = boxes;
+    expect(heart).not.toBeNull();
+    expect(dim).not.toBeNull();
+    expect(source).not.toBeNull();
+    if (heart && dim && source) {
+      const center = (b: { x: number; width: number }) => b.x + b.width / 2;
+      expect(Math.abs(center(source) - center(heart))).toBeLessThanOrEqual(1);
+      expect(Math.abs(center(source) - center(dim))).toBeLessThanOrEqual(1);
+    }
+  }
+});

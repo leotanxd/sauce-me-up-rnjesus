@@ -727,8 +727,12 @@ function SauceCard({ sauce, blurred, onToggleBlur, dimmed, onToggleDim, current 
           </span>
         </PillButton>
 
-        {/* rail — source link and page arrows, at the corner */}
-        <div className={`flex flex-col items-center gap-4 [@media(max-height:560px)]:gap-2 ${chromeClass}`}>
+        {/* rail — source link and page arrows, at the corner.
+            items-end (not items-center): the rail is as wide as
+            the two-arrow row, so centering would shift the
+            source button left of the heart/Dim axis above it.
+            Right-aligning keeps all three on one center axis. */}
+        <div className={`flex flex-col items-end gap-4 [@media(max-height:560px)]:gap-2 ${chromeClass}`}>
           <a
             href={sauce.url}
             target="_blank"
