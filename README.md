@@ -92,119 +92,77 @@ Things to know:
 
 ## Architecture
 
-Three parts: a Python core package, a FastAPI backend, and a React
-frontend. The backend serves the API and the built frontend as one
-service.
+One TypeScript monolith: a Node 24 server, a React client, and shared
+API contracts in a single root package. The server serves the API and
+the built frontend as one service.
 
-- **`api/sauce_me_up/upstream/`** — the upstream client inside the
-  installable Python package (see `api/pyproject.toml`)
-  that talks to the upstream catalogue (the nhentai API v2):
-  - `http_client` — JSON transport with retry/backoff and
-    deadline-aware timeouts.
-  - `pools` — per-mode search pools (`FeedMode`: random / popular),
-    so picks draw from buffered result pages instead of one request
-    per sauce.
-  - `models` — frozen dataclasses parsed once at the boundary;
-    title priority, page ordering, and the English-language check
-    live here.
-  - `cdn` — builds media URLs across the upstream's CDN mirrors.
-  - `client` — the `NhentaiClient` facade the backend uses.
-- **`api/sauce_me_up/`** — FastAPI, composed in `create_app()`. The
-  package top level also holds `cli` — a small command-line front
-  end (`python -m sauce_me_up.cli`) — plus the cross-cutting
-  `metrics` registry and `request_context` request-ID context,
-  shared by the app and upstream layers:
-  - `picker` — the serving service. Picks use **reserve-at-draw**
-    concurrency: an ID is atomically checked-and-reserved under a
-    lock, all network work happens outside the lock, and batches
-    generate in parallel (concurrency cap 4) without ever serving a
-    duplicate.
-  - `stores` — the no-repeat window (last 1000 served) and the
-    detail cache (300s TTL, max 128 entries).
-  - Pydantic response schemas, so the wire format is explicit.
-  - **Cache-header policy** — `/assets/*` is served immutable (the
-    filenames are hashed), HTML is `no-cache` (deploys show up
-    immediately), and `/api/*` is left unstamped.
-  - **Truthful `/api/health`** — always HTTP 200 with
-    `status: "ok"`, plus an `upstream` block reporting `ok` /
-    `stale` / `unknown` from the last observed upstream success
-    (15-minute freshness window). It never probes upstream, so
-    health checks cost no quota.
-  - **`/api/metrics` + request IDs** — in-process, low-cardinality
-    counters (upstream calls/retries/429s, cooldown activations,
-    detail-cache hits/misses, pool refills, pick outcomes, batch
-    durations) served as JSON; every request carries an
-    `X-Request-ID` that also prefixes its server log lines, so a
-    client-visible failure can be matched to the logs.
-- **`web/`** — Vite + React + Tailwind. All state lives in
-  hooks — `useSauceFeed` (feed, modes, blur, dim), `useGalleryPages`
-  (per-card paging), `useHorizontalSwipe` (swipe paging),
-  `useImageZoom` (per-card image-only zoom) and `useUiZoom`
-  (feed-level UI zoom) — and the components are layout only. The feed windows rendering to the
-  active card ±2.
+- **`src/server/`** — Node built-ins HTTP server (no framework),
+  composed in `createApp()`, plus the CLI front end.
+  - `upstream/` — JSON transport with retry/backoff, hard deadlines,
+    403/429 cooldown, and the global waiting token bucket; per-mode
+    search pools; defensive upstream models; CDN URL building; and
+    the `NhentaiClient` facade.
+  - `picker.ts` — reserve-at-draw picks: an ID is synchronously
+    checked-and-reserved before any await, batches generate in
+    parallel (concurrency cap 4), and duplicates are never served.
+  - `stores.ts` — no-repeat window (last 1000 served) and detail
+    cache (300s TTL, max 128 entries).
+  - Cache-header policy: `/assets/*` immutable, other non-API 200
+    responses `no-cache`, `/api/*` unstamped.
+  - Truthful `/api/health`: always HTTP 200, upstream
+    `ok`/`stale`/`unknown`, never probes upstream.
+  - `/api/metrics` + `X-Request-ID`: low-cardinality in-process
+    counters; request IDs prefix server log lines.
+- **`src/client/`** — Vite + React + Tailwind. State lives in hooks
+  (`useSauceFeed`, `useGalleryPages`, `useHorizontalSwipe`,
+  `useImageZoom`, `useUiZoom`); components are layout only.
+- **`src/shared/`** — API types, constants, and validation shared by
+  client and server.
 
 Project layout:
 
 ```
-web/          React feed UI (hooks own the state)
-api/          Python package: sauce_me_up (FastAPI app + upstream client)
-api/tests/    Backend pytest suite (fully offline)
+src/client/   React feed UI
+src/server/   Node/TypeScript API + upstream client + CLI
+src/shared/   Shared API contracts
+tests/        Server/shared Vitest suites and fixtures
+e2e/          Playwright suite + TypeScript stub upstream
 docs/         Deployment walkthrough (DEPLOY.md)
-Dockerfile    Single-service image (see docs/DEPLOY.md)
+Dockerfile    Single-service Node image
 ```
 
 ## Development
 
-Prerequisites: Python ≥ 3.11 and Node 24.
+Prerequisite: Node 24.
 
 ```bash
-cd api && pip install -e ".[test]"   # the package (incl. httpx) plus test deps (pytest)
-                                     # runtime only: pip install -e .
-                                     # reproducible installs: requirements.txt /
-                                     # requirements-dev.txt are hash-locked
-                                     # (pip-compile output — regenerate, don't
-                                     # hand-edit; see the headers in those files)
-
-uvicorn sauce_me_up.app:app --port 8000    # API (+ built frontend, if present) — from api/
-
-cd web && npm ci && npm run dev            # dev UI at localhost:5173
-                                           # (CORS is pre-allowed)
-
-cd api && python -m sauce_me_up.cli        # command-line front end
+npm ci
+npm run dev          # TypeScript API on :8000 + Vite UI on :5173
+npm run build        # dist/client + dist/server.mjs + dist/cli.mjs
+npm start            # built server (honours $PORT / $HOST)
+npm run cli          # command-line front end (after build)
 ```
 
 ## Tests & CI
 
 ```bash
-cd api && pytest                   # backend suite (api/tests/, fully offline —
-                                   # fake transport and fake client)
-ruff check sauce_me_up tests       # Python lint (+ ruff format --check) — from api/
-mypy sauce_me_up                   # Python type check (permissive config) — from api/
-cd web && npm test                 # Vitest hook + component tests
-npm run typecheck                  # TypeScript, no emit
-npm run lint                       # eslint (flat config)
-npm run build                      # production bundle
-npm run test:e2e                   # Playwright smoke suite (needs the
-                                   # build above + the dev Python env)
+npm test             # client + server/shared Vitest
+npm run typecheck    # client + server TypeScript, no emit
+npm run lint         # eslint (flat config)
+npm run build        # production client + server bundles
+npm run e2e          # Playwright against the TypeScript stub
 ```
 
-CI runs on GitHub Actions (`.github/workflows/ci.yml`) on pushes to
-`main` and on pull requests: backend pytest on Python 3.12 (installed
-from the hash-locked `requirements-dev.txt`), frontend typecheck +
-test + build on Node 24, a lint job (ruff + mypy on the Python side,
-eslint on the frontend), and a Playwright E2E smoke suite
-(`web/e2e/`) against the real built app with a stub upstream.
+CI runs the TypeScript gates and Playwright E2E on Node 24.
 
 ## Deployment
 
-One Docker image: a multi-stage build compiles the frontend in
-stage 1, then the Python service runs it together with the API —
-as a non-root user (`appuser`), with an exec-form command that
-honours `$PORT` and a healthcheck built on Python's urllib. It
-deploys to Render's free plan, auto-deploying on every push to
-`main`. One caveat: the no-repeat memory and caches live
-per-process, so the service runs a single worker/instance. See
-[docs/DEPLOY.md](docs/DEPLOY.md) for the full walkthrough.
+One Docker image: a multi-stage Node 24 build compiles the client and
+server, then runs `node dist/server.mjs` as a non-root user, honouring
+`$PORT`, with a Node healthcheck against `/api/health`. It deploys to
+Render's free plan. The no-repeat memory and caches live per-process,
+so the service runs a single instance. See
+[docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Credits
 

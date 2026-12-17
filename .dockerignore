@@ -1,9 +1,8 @@
 .git
-**/__pycache__
-**/.pytest_cache
 **/.env
-web/node_modules
-web/dist
-api/tests
+node_modules
+dist
+test-results
+playwright-report
 archive
 *.muse-github-snapshot-sync.json

@@ -12,5 +12,6 @@ services:
     # (async, observed-state only — it never probes upstream).
     healthCheckPath: /api/health
     # No environment variables or secrets are required.
+    # Optional: HANIME_ENABLED=0 disables the hanime catalogue source.
     # Free services spin down after ~15 min idle and take ~30-60s
     # to wake on the next visit — that is expected on the free plan.

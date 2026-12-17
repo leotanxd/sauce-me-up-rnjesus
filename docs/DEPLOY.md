@@ -1,7 +1,7 @@
 # Deploying — free, one public URL
 
 The app deploys as **one service**: the Docker image builds the React
-frontend, and FastAPI serves both `/api/*` and the built frontend.
+frontend and server, and Node serves both `/api/*` and the built frontend.
 No database, no secrets, no environment variables.
 
 ## Option A — Render (recommended, free)
@@ -30,10 +30,10 @@ Notes:
   reset on every restart; there is no external metrics service.
 - The upstream client talks to the upstream **directly**: it ignores
   proxy environment variables (`HTTP_PROXY` etc.) by design
-  (`trust_env=False` on the pooled httpx client), so no proxy
+  (no proxy agent is configured for the pooled Undici client), so no proxy
   configuration on the host can leak into or reroute upstream traffic.
 - The no-repeat memory, search-result pool, and caches are **per
-  process**: keep the service at one uvicorn worker / one instance, or
+  process**: keep the service at one Node process / one instance, or
   the "no repeats" window fragments across processes. See
   "Scaling out" below before changing that.
 
@@ -48,41 +48,37 @@ decision that divergence is acceptable:
 
 | Per-process state | Where it lives | What breaks if it diverges |
 | --- | --- | --- |
-| No-repeat window (last ~1000 served IDs) | `RecentServedStore` (`api/sauce_me_up/stores.py`) | The same gallery can be served by two processes back-to-back; batches stay internally duplicate-free only |
-| Gallery detail cache (TTL + LRU) | `DetailCache` (`api/sauce_me_up/stores.py`) | Just extra upstream detail fetches — wasteful, not incorrect |
-| Search-result pools, per feed mode | `SearchPool` (`api/sauce_me_up/upstream/pools.py`) | Extra search fetches; modes stay correct per process |
-| Upstream 429/403 cooldown + request budget | `JsonHttpClient` (`api/sauce_me_up/upstream/http_client.py`) | Each process keeps its own cooldown and spends its own full budget — total upstream pressure multiplies by the process count, defeating both protections |
-| Detail single-flight map | `SaucePicker` (`api/sauce_me_up/picker.py`) | Duplicate in-flight detail fetches across processes (the Package 2 waste returns) |
-| Metrics registry | `Metrics` (`api/sauce_me_up/metrics.py`) | `/api/metrics` reports only the answering process's counters |
-| CDN config cache | `MediaUrlBuilder` (`api/sauce_me_up/upstream/cdn.py`) | Harmless: one extra config fetch per process per TTL window |
+| No-repeat window (last ~1000 served IDs) | `RecentServedStore` (`src/server/stores.ts`) | The same gallery can be served by two processes back-to-back; batches stay internally duplicate-free only |
+| Gallery detail cache (TTL + LRU) | `DetailCache` (`src/server/stores.ts`) | Just extra upstream detail fetches — wasteful, not incorrect |
+| Search-result pools, per feed mode | `SearchPool` (`src/server/upstream/pools.ts`) | Extra search fetches; modes stay correct per process |
+| Upstream 429/403 cooldown + request budget | `JsonHttpClient` (`src/server/upstream/http-client.ts`) | Each process keeps its own cooldown and spends its own full budget — total upstream pressure multiplies by the process count, defeating both protections |
+| Detail single-flight map | `SaucePicker` (`src/server/picker.ts`) | Duplicate in-flight detail fetches across processes (the Package 2 waste returns) |
+| Metrics registry | `Metrics` (`src/server/metrics.ts`) | `/api/metrics` reports only the answering process's counters |
+| CDN config cache | `MediaUrlBuilder` (`src/server/upstream/cdn.ts`) | Harmless: one extra config fetch per process per TTL window |
 
 Until that shared-state work is done (it is deliberately not built —
 see the implementation plan's Package 4 notes), run exactly one
-uvicorn worker in exactly one instance, which is what the Dockerfile
+Node process in exactly one instance, which is what the Dockerfile
 and `render.yaml` do.
 
 ## Base-image digests
 
-The Dockerfile pins both base images by digest
-(`node:24-slim@sha256:…`, `python:3.12-slim@sha256:…`) so a rebuild
+The Dockerfile pins the Node base image by digest
+(`node:24-slim@sha256:…`) so a rebuild
 cannot silently pick up a different image under the same tag.
-Refresh them manually — monthly-ish, or when Node/Python publish
+Refresh them manually — monthly-ish, or when Node publishes
 security releases:
 
 ```bash
 # Prints the current manifest-list digest for a tag:
 curl -s "https://hub.docker.com/v2/repositories/library/node/tags/24-slim" \
-  | python3 -c "import json,sys; print(json.load(sys.stdin)['digest'])"
-curl -s "https://hub.docker.com/v2/repositories/library/python/tags/3.12-slim" \
-  | python3 -c "import json,sys; print(json.load(sys.stdin)['digest'])"
+  | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).digest))"
 ```
 
 Paste the new digest into the `FROM` line, rebuild, and run the test
 suites before pushing — a digest bump is a dependency change like
-any other. Python dependencies are likewise frozen with hashes in
-`api/requirements.txt` / `api/requirements-dev.txt` (regenerate with
-`pip-compile --generate-hashes` from `api/pyproject.toml`, run from
-`api/`; never hand-edit them).
+any other. Node dependencies are frozen in the root
+`package-lock.json`; regenerate it with npm, never hand-edit it.
 
 ## Option B — the same Docker image anywhere else
 
