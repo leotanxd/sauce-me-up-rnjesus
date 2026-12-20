@@ -6,6 +6,7 @@ import {
   isCloudflareChallenge,
   parseHentaiHavenApi,
   parseHentaiHavenListing,
+  parseHentaiHavenSeed,
 } from "../../src/server/upstream/hentaihaven.js";
 import {
   JsonHttpClient,
@@ -51,6 +52,7 @@ function makePicker(
   transport = new FakeTransport(),
   clock = new FakeClock(),
   enabled = true,
+  seedCatalogue: ReturnType<typeof parseHentaiHavenSeed> = [],
 ) {
   const picker = new HentaiHavenPicker({
     http: new JsonHttpClient({
@@ -68,6 +70,7 @@ function makePicker(
     clock: clock.clock,
     logger: silentLogger,
     random: () => 0.5,
+    seedCatalogue,
   });
   return { picker, transport, clock };
 }
@@ -240,5 +243,32 @@ describe("hentaihaven routes", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("hentaihaven seed catalogue", () => {
+  const seed = parseHentaiHavenSeed({
+    entries: [
+      { title: "Seed One", url: "https://hentaihaven.xxx/watch/seed-one/", poster: "https://img.hentaihaven.xxx/p/1.jpg", views: 5000, rating: 4.5, uncensored: true },
+      { title: "Seed Two", url: "https://hentaihaven.xxx/watch/seed-two/", poster: "https://img.hentaihaven.xxx/p/2.jpg", views: 9000, rating: null, uncensored: false },
+      { title: "Dupe", url: "https://hentaihaven.xxx/watch/seed-one/", poster: "https://img.hentaihaven.xxx/p/3.jpg", views: 1 },
+      { title: "No poster", url: "https://hentaihaven.xxx/watch/no-poster/", poster: null, views: 1 },
+    ],
+  });
+
+  it("parses seed entries, dedupes, tags uncensored/rating", () => {
+    expect(seed).toHaveLength(2);
+    expect(seed[0]).toMatchObject({ slug: "seed-one", views: 5000, brand: null, tags: ["uncensored", "★ 4.5"] });
+    expect(seed[0].blurUrl).toContain("/api/img/blur/");
+  });
+
+  it("serves seed when live scrape is challenged", async () => {
+    const transport = new FakeTransport();
+    transport.body = "<html><title>Just a moment...</title></html>";
+    const { picker } = makePicker(transport, new FakeClock(), true, seed);
+    const popular = await picker.nextSingle("popular");
+    expect(popular.slug).toBe("seed-two");
+    const batch = await picker.batch(2, "random");
+    expect(new Set(batch.items.map((i) => i.slug)).size).toBe(2);
   });
 });

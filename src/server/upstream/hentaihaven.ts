@@ -31,6 +31,7 @@ import {
 } from "../stores.js";
 import { UpstreamBlocked } from "./errors.js";
 import type { JsonHttpClient } from "./http-client.js";
+import seedPayload from "./hentaihaven-seed.json" with { type: "json" };
 
 export interface HentaiHavenPickerOptions {
   http: JsonHttpClient;
@@ -49,6 +50,10 @@ export interface HentaiHavenPickerOptions {
   /** FEED_QUALITY_ENABLED=0: title dedupe off, new params rejected
    * upstream of here; legacy behaviour restored. */
   feedQualityEnabled?: boolean;
+  /** Bundled seed catalogue (browser-extracted) served when the
+   * live scrape is challenged/fails. Defaults to the bundled
+   * seed file; pass [] to disable (tests). */
+  seedCatalogue?: HentaiHavenItem[];
 }
 
 export interface HentaiHavenBatchOptions {
@@ -267,6 +272,66 @@ export function parseHentaiHavenApi(payload: unknown): HentaiHavenItem[] {
   return items;
 }
 
+/** Parse the bundled seed catalogue: browser-extracted entries
+ * {title,url,poster,views,rating,uncensored}. No tags/studio in
+ * the seed, so filters degrade honestly (uncensored is the only
+ * tag; rating is shown as a meta tag). */
+export function parseHentaiHavenSeed(payload: unknown): HentaiHavenItem[] {
+  if (typeof payload !== "object" || payload === null) return [];
+  const entries = (payload as Record<string, unknown>).entries;
+  if (!Array.isArray(entries)) return [];
+  const items: HentaiHavenItem[] = [];
+  const seen = new Set<string>();
+  const usedIds = new Set<number>();
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const e = entry as Record<string, unknown>;
+    const title = typeof e.title === "string" ? stripTags(e.title) : "";
+    const url = resolveUrl(
+      typeof e.url === "string" ? e.url : null,
+      "https://hentaihaven.xxx",
+    );
+    const posterUrl = resolveUrl(
+      typeof e.poster === "string" ? e.poster : null,
+      "https://hentaihaven.xxx",
+    );
+    if (!title || !url || !posterUrl) continue;
+    const slug =
+      new URL(url).pathname.split("/").filter(Boolean).pop()?.toLowerCase() ??
+      "";
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    let id = hentaihavenIdForSlug(slug);
+    while (usedIds.has(id)) id += 1;
+    usedIds.add(id);
+    const tags: string[] = [];
+    if (e.uncensored === true) tags.push("uncensored");
+    if (typeof e.rating === "number" && e.rating > 0) {
+      tags.push(`★ ${e.rating.toFixed(1)}`);
+    }
+    items.push(
+      withVariants({
+        kind: "hentaihaven",
+        source: "hentaihaven",
+        id,
+        slug,
+        title,
+        url,
+        posterUrl,
+        coverUrl: posterUrl,
+        brand: null,
+        tags,
+        views:
+          typeof e.views === "number" && e.views >= 0
+            ? Math.trunc(e.views)
+            : null,
+        likes: null,
+      }),
+    );
+  }
+  return items;
+}
+
 export function isCloudflareChallenge(html: string): boolean {
   return /just a moment|attention required|cf-challenge|challenge-platform|verify you are human/i.test(
     html.slice(0, 200_000),
@@ -294,6 +359,9 @@ export class HentaiHavenPicker {
   readonly #random: () => number;
   readonly #recent: RecentServedStore;
   readonly #feedQualityEnabled: boolean;
+  readonly #seed: HentaiHavenItem[];
+  #seedRetryAt = 0;
+  #backgroundRefresh: Promise<void> | null = null;
 
   #catalogue: HentaiHavenItem[] | null = null;
   #catalogueAt = 0;
@@ -322,6 +390,36 @@ export class HentaiHavenPicker {
     this.#random = options.random ?? Math.random;
     this.#recent = new RecentServedStore(options.recentMax ?? 1000);
     this.#feedQualityEnabled = options.feedQualityEnabled ?? true;
+    this.#seed = options.seedCatalogue ?? parseHentaiHavenSeed(seedPayload);
+  }
+
+  #adoptCatalogue(items: HentaiHavenItem[]): void {
+    this.#catalogue = items;
+    this.#catalogueAt = this.#clock();
+    this.#deck = [];
+    this.#popular = [...items].sort((a, b) => (b.views ?? 0) - (a.views ?? 0));
+    this.#popularCursor = 0;
+  }
+
+  /** Seed-first: serve the bundled seed immediately and try one
+   * background live refresh per cache TTL (cooldown/budget in the
+   * HTTP client still apply; failure keeps serving the seed). */
+  #maybeBackgroundRefresh(): void {
+    if (this.#backgroundRefresh || this.#clock() < this.#seedRetryAt) return;
+    this.#seedRetryAt = this.#clock() + this.#cacheTtlSeconds;
+    this.#backgroundRefresh = (async () => {
+      try {
+        const items = await this.#fetchCatalogue();
+        this.#adoptCatalogue(items);
+        this.#metrics?.hentaihavenCatalogueLoaded(items.length);
+      } catch (error) {
+        this.#logger.warn(
+          `HentaiHaven live refresh failed; serving seed catalogue: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      } finally {
+        this.#backgroundRefresh = null;
+      }
+    })();
   }
 
   async #fetchCatalogue(): Promise<HentaiHavenItem[]> {
@@ -380,20 +478,28 @@ export class HentaiHavenPicker {
       this.#catalogue !== null &&
       this.#clock() - this.#catalogueAt < this.#cacheTtlSeconds;
     if (fresh) return this.#catalogue!;
+    if (this.#catalogue === null && this.#seed.length > 0) {
+      this.#adoptCatalogue(this.#seed);
+      this.#metrics?.hentaihavenCatalogueLoaded(this.#seed.length);
+      this.#maybeBackgroundRefresh();
+      return this.#catalogue!;
+    }
     if (this.#inFlight) return this.#inFlight;
     this.#inFlight = (async () => {
       try {
         const items = await this.#fetchCatalogue();
-        this.#catalogue = items;
-        this.#catalogueAt = this.#clock();
-        this.#deck = [];
-        this.#popular = [...items].sort(
-          (a, b) => (b.views ?? 0) - (a.views ?? 0),
-        );
-        this.#popularCursor = 0;
+        this.#adoptCatalogue(items);
         this.#metrics?.hentaihavenCatalogueLoaded(items.length);
         return items;
       } catch (error) {
+        if (this.#seed.length > 0) {
+          this.#logger.warn(
+            `HentaiHaven catalogue fetch failed; serving seed catalogue: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          this.#adoptCatalogue(this.#seed);
+          this.#seedRetryAt = this.#clock() + this.#cacheTtlSeconds;
+          return this.#catalogue!;
+        }
         if (this.#catalogue !== null) {
           this.#logger.warn(
             `HentaiHaven catalogue refresh failed; serving stale catalogue: ${error instanceof Error ? error.message : String(error)}`,
