@@ -859,11 +859,14 @@ export class FeedSessionManager {
     return this.#store.size;
   }
 
-  /** Create a session and synchronously fill the ready window so
-   * the first page rides inline (one RTT). If nothing at all can
-   * be filled, the picker's 503/502 propagates and NO session is
-   * created; a partial fill creates the session in
-   * state:"waiting" with background refill continuing. */
+  /** Create a session and synchronously fill only the initial
+   * window (feedCreateInitialWindow, one chunk) so the first
+   * page rides inline without waiting for the full ready
+   * window; background refill tops up to feedReadyWindow. If
+   * nothing at all can be filled, the picker's 503/502
+   * propagates and NO session is created; a partial fill
+   * creates the session in state:"waiting" with background
+   * refill continuing. */
   async create(request: FeedCreateRequest): Promise<FeedCreateOut> {
     if (!this.#settings.feedSessionsEnabled) {
       throw new HttpError(503, "Feed sessions are disabled.", {
@@ -957,10 +960,18 @@ export class FeedSessionManager {
         exhausted: false,
         zeroNewChunks: 0,
       };
-      const target = Math.max(request.n, this.#settings.feedReadyWindow);
+      const initialWindow = Math.max(
+        1,
+        Math.min(
+          this.#settings.feedReadyWindow,
+          this.#settings.feedCreateInitialWindow,
+        ),
+      );
       let fillError: unknown = null;
       try {
-        await this.#fill(session, target, 10);
+        // One chunk only: respond as soon as the first cards are
+        // in; #maybeRefill below fills the full window behind us.
+        await this.#fill(session, initialWindow, initialWindow, true);
       } catch (error) {
         fillError = error;
       }
@@ -981,7 +992,16 @@ export class FeedSessionManager {
       }
       this.#store.add(session);
       this.#metrics?.feedSessionCreated();
-      const cards = this.#deliver(session, -1, request.n);
+      // Deliver at most initialWindow-1 inline so at least one
+      // card stays queued (state:"ready") while refill runs;
+      // the client pages the rest by cursor as usual.
+      const inlineCap =
+        initialWindow > 1 ? initialWindow - 1 : initialWindow;
+      const cards = this.#deliver(
+        session,
+        -1,
+        Math.min(request.n, inlineCap),
+      );
       this.#maybeRefill(session);
       const out: FeedCreateOut = {
         feedId: token,
@@ -989,7 +1009,13 @@ export class FeedSessionManager {
         mode: session.mode,
         cards,
         nextCursor: cards.length > 0 ? cards[cards.length - 1].seq + 1 : 0,
-        state: this.#state(session),
+        // Cards inline + refill running (or queued) = ready,
+        // even if dedupe left the queue momentarily empty;
+        // waiting only when a refill error is backing off.
+        state:
+          cards.length > 0 && !session.exhausted && !session.refillError
+            ? "ready"
+            : this.#state(session),
         expiresInSeconds: this.#expiresIn(session),
       };
       // Echoes only when requested: legacy creates byte-identical.
@@ -1111,6 +1137,7 @@ export class FeedSessionManager {
     session: FeedSession,
     target: number,
     maxChunk: number,
+    stopAfterFirstChunk = false,
   ): Promise<void> {
     if (
       (session.source === "hanime" && !this.#settings.hanimeEnabled) ||
@@ -1208,6 +1235,10 @@ export class FeedSessionManager {
       } else {
         session.zeroNewChunks = 0;
       }
+      // Create path: first chunk with any cards is enough to
+      // respond; background refill completes the window. A
+      // zero-new chunk keeps looping (dedupe ate it).
+      if (stopAfterFirstChunk && added > 0) return;
     }
   }
 }

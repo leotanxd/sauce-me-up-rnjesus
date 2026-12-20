@@ -79,10 +79,31 @@ describe("FeedSessionManager create/page", () => {
     const out = await create(manager);
     expect(out.feedId).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(out.source).toBe("nhentai");
-    expect(out.cards.map((c) => c.seq)).toEqual([0, 1, 2, 3, 4]);
-    expect(out.nextCursor).toBe(5);
+    // Fast create: initial window 5, at most 4 inline.
+    expect(out.cards.map((c) => c.seq)).toEqual([0, 1, 2, 3]);
+    expect(out.nextCursor).toBe(4);
     expect(out.state).toBe("ready");
     expect(out.expiresInSeconds).toBe(1800);
+    await flush();
+  });
+
+  it("create responds after first chunk while refill is gated", async () => {
+    const { manager, nhentai } = makeManager();
+    const gate = deferred<FeedItem[]>();
+    nhentai.handler = (n, call) => {
+      if (call === 1) {
+        return Array.from({ length: n }, () => item(nhentai.nextId++));
+      }
+      return gate.promise;
+    };
+    // Resolves despite the background refill never completing.
+    const out = await create(manager, { n: 1 });
+    expect(out.cards.map((c) => c.seq)).toEqual([0]);
+    expect(out.state).toBe("ready");
+    gate.resolve(Array.from({ length: 5 }, () => item(nhentai.nextId++)));
+    await flush();
+    const page = manager.page(out.feedId, out.nextCursor - 1, 10);
+    expect(page.cards.map((c) => c.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     await flush();
   });
 
@@ -103,7 +124,7 @@ describe("FeedSessionManager create/page", () => {
     const first = manager.page(out.feedId, out.nextCursor - 1, 5);
     const reread = manager.page(out.feedId, out.nextCursor - 1, 5);
     expect(reread.cards).toEqual(first.cards);
-    expect(first.cards.map((c) => c.seq)).toEqual([5, 6, 7, 8, 9]);
+    expect(first.cards.map((c) => c.seq)).toEqual([4, 5, 6, 7, 8]);
     await flush();
     const seen = new Set<number>();
     let cursor = -1;
@@ -177,7 +198,7 @@ describe("FeedSessionManager failure modes", () => {
     expect(manager.sessionCount).toBe(0);
   });
 
-  it("partial first page creates a waiting session", async () => {
+  it("partial first chunk still creates; refill failure -> waiting", async () => {
     const { manager, nhentai } = makeManager();
     nhentai.handler = (_n, call) => {
       if (call === 1) return [item(1), item(2), item(3)];
@@ -185,14 +206,20 @@ describe("FeedSessionManager failure modes", () => {
     };
     const out = await create(manager);
     expect(out.cards).toHaveLength(3);
-    expect(out.state).toBe("waiting");
+    expect(out.state).toBe("ready");
     expect(manager.sessionCount).toBe(1);
+    await flush();
+    const page = manager.page(out.feedId, out.nextCursor - 1, 5);
+    expect(page.cards).toEqual([]);
+    expect(page.state).toBe("waiting");
+    expect(page.retryAfterSeconds).toBe(30);
   });
 
   it("refill failure drains the window, then waiting + retry hint, then recovers", async () => {
     const clock = new FakeClock();
     const { manager, nhentai } = makeManager({}, clock);
-    // Create fill = 2 calls (10 + 2); the background refill fails.
+    // Create fill = 1 chunk; background refill chunk 2 lands,
+    // chunk 3 fails.
     nhentai.handler = (n, call) => {
       if (call === 3) {
         throw new HttpError(503, "busy", { "Retry-After": "30" });
@@ -202,7 +229,7 @@ describe("FeedSessionManager failure modes", () => {
     const out = await create(manager);
     await flush();
     const drained = manager.page(out.feedId, out.nextCursor - 1, 10);
-    expect(drained.cards).toHaveLength(7);
+    expect(drained.cards).toHaveLength(6);
     expect(drained.state).toBe("waiting");
     expect(drained.retryAfterSeconds).toBe(30);
     // Still backing off: no new refill attempt, still waiting.
@@ -398,7 +425,7 @@ describe("feed HTTP routes", () => {
       expiresInSeconds: number;
     };
     expect(body.feedId).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(body.cards).toHaveLength(5);
+    expect(body.cards).toHaveLength(3);
     expect(body.cards.some((c) => c.item.id <= 2)).toBe(false);
     expect(body.state).toBe("ready");
     expect(body.expiresInSeconds).toBe(1800);
@@ -408,7 +435,7 @@ describe("feed HTTP routes", () => {
     );
     expect(page.status).toBe(200);
     const pageBody = (await page.json()) as typeof body;
-    expect(pageBody.cards.map((c) => c.seq)).toEqual([5, 6, 7, 8, 9]);
+    expect(pageBody.cards.map((c) => c.seq)).toEqual([3, 4, 5, 6, 7]);
 
     const deleted = await fetch(`${base}/api/feed/${body.feedId}`, {
       method: "DELETE",
@@ -499,6 +526,6 @@ describe("feed HTTP routes", () => {
     const body = (await res.json()) as { source: string; mode: string; cards: unknown[] };
     expect(body.source).toBe("nhentai");
     expect(body.mode).toBe("random");
-    expect(body.cards).toHaveLength(5);
+    expect(body.cards).toHaveLength(4);
   });
 });

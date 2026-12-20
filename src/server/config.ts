@@ -65,6 +65,11 @@ export interface Settings {
    * back to legacy routes) and queue/session bounds. */
   feedSessionsEnabled: boolean;
   feedReadyWindow: number;
+  /** Cards filled synchronously on create before responding
+   * (deliver at most one fewer inline, keeping >=1 queued);
+   * the rest of feedReadyWindow fills in the background. Keeps
+   * create latency off the full-window fill on slow sources. */
+  feedCreateInitialWindow: number;
   feedLowWaterMark: number;
   feedRefillChunk: number;
   feedDeliveredRingSize: number;
@@ -126,6 +131,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   catalogueMinEntries: 25,
   feedSessionsEnabled: true,
   feedReadyWindow: 12,
+  feedCreateInitialWindow: 5,
   feedLowWaterMark: 8,
   feedRefillChunk: 5,
   feedDeliveredRingSize: 100,
