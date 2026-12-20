@@ -13,6 +13,7 @@ import {
 } from "../src/server/upstream/http-client.js";
 import { SearchPool } from "../src/server/upstream/pools.js";
 import { HanimePicker } from "../src/server/upstream/hanime.js";
+import { HentaiHavenPicker } from "../src/server/upstream/hentaihaven.js";
 import { CatalogueIndex } from "../src/server/upstream/catalogue-index.js";
 
 const APP_PORT = Number(process.env.E2E_APP_PORT ?? "8901");
@@ -369,6 +370,10 @@ const imageServer = createServer((req, res) => {
     send(req, res, 200, Buffer.from(JSON.stringify({ fail_search: failSearch, fail_hanime: failHanime })), "application/json");
     return;
   }
+  if (url.pathname.startsWith("/hentaihaven/")) {
+    send(req, res, 200, imageFor("/thumb.jpg"), "image/png");
+    return;
+  }
   if (url.pathname.startsWith("/hanime/")) {
     send(req, res, 200, imageFor("/thumb.jpg"), "image/png");
     return;
@@ -442,8 +447,37 @@ const hanimePicker = new HanimePicker({
 });
 
 hanimePickerRef = hanimePicker;
+
+class HentaiHavenStubTransport implements UpstreamTransport {
+  async get(url: string): Promise<TransportResponse> {
+    const page = Number(/\/page\/(\d+)\//.exec(url)?.[1] ?? "1");
+    const cards = Array.from({ length: 25 }, (_unused, index) => {
+      const n = (page - 1) * 25 + index + 1;
+      return `<div class="page-item-detail video"><div class="item-thumb"><a href="https://hentaihaven.xxx/watch/stub-haven-${n}/" title="Stub Haven ${n} Extra Words Here"><img src="http://127.0.0.1:${IMG_PORT}/hentaihaven/${n}.jpg" alt="Stub Haven ${n}"></a></div><div class="post-title"><h3><a href="https://hentaihaven.xxx/watch/stub-haven-${n}/">Stub Haven ${n} Extra Words Here</a></h3></div><span>${(100000 - n * 100).toLocaleString()} views</span><a href="https://hentaihaven.xxx/series/stub/">stub</a><a href="https://hentaihaven.xxx/studio/stub-studio/">Stub Studio</a></div>`;
+    }).join("");
+    return {
+      statusCode: 200,
+      headers: {},
+      content: new TextEncoder().encode(`<html><body>${cards}</body></html>`),
+    };
+  }
+}
+
+const hentaihavenPicker = new HentaiHavenPicker({
+  http: new JsonHttpClient({
+    transport: new HentaiHavenStubTransport(),
+    budgetRatePerMinute: 100_000,
+    budgetBurst: 10_000,
+    logger: silentLogger,
+  }),
+  baseUrl: "https://hentaihaven.xxx",
+  listingPages: 2,
+  pageDelayMs: 0,
+  logger: silentLogger,
+});
 const app = createApp({
   hanimePicker,
+  hentaihavenPicker,
   client,
   catalogue,
   settings: {

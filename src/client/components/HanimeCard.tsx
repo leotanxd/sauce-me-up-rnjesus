@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react"
-import type { HanimeItem } from "../../shared/api-types"
+import type { VideoItem } from "../../shared/api-types"
 import LikeButton from "./ui/LikeButton"
 import PillButton, {
   ACTION_STACK,
@@ -9,7 +9,7 @@ import PillButton, {
 import { waitForImage } from "../lib/waitForImage"
 
 type Props = {
-  item: HanimeItem
+  item: VideoItem
   blurred: boolean
   onToggleBlur: () => void
   dimmed: boolean
@@ -29,7 +29,7 @@ function formatViews(views: number | null): string {
 /** Hanime catalogue card: same snap geometry and right column as
  * SauceCard, poster art only (catalogue-only source — no in-app
  * playback). Blur matches nhentai exactly: shared global state,
- * default ON, tapping the poster toggles blur on/off. The Source button opens hanime.tv. */
+ * default ON, tapping the poster toggles blur on/off. The Source button opens the source site. */
 function HanimeCard({
   item,
   blurred,
@@ -212,7 +212,7 @@ function HanimeCard({
         </div>
 
         <div className={chromeClass}>
-          <LikeButton source="hanime" id={item.id} />
+          <LikeButton source={item.source} id={item.id} />
         </div>
 
         {/* Dim toggle — never chrome-hidden (only dim exit);

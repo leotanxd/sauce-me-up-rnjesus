@@ -498,7 +498,7 @@ export default function FilterPanel({ source, filters, onApply, onClose }: Props
           ) : (
             <TextField
               id="filter-brand"
-              label="Brand"
+              label={source === "hentaihaven" ? "Studio" : "Brand"}
               value={staged.brand ?? ""}
               onChange={(value) =>
                 setStaged((prev) => ({ ...prev, brand: value }))

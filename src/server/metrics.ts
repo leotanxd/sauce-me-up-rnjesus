@@ -91,6 +91,10 @@ function initialCounters(): Record<string, number> {
   counters["hanime.index_loads"] = 0;
   counters["hanime.catalogue_size"] = 0;
   counters["hanime.picks.served"] = 0;
+  counters["hentaihaven.catalogue_loads"] = 0;
+  counters["hentaihaven.catalogue_size"] = 0;
+  counters["hentaihaven.picks.served"] = 0;
+  counters["hentaihaven.challenge_blocks"] = 0;
   for (const mode of POOL_MODES) {
     counters[`catalogue.size.${mode}`] = 0;
     counters[`catalogue.sampler_calls.${mode}`] = 0;
@@ -200,6 +204,20 @@ export class Metrics {
   hanimePickServed(count = 1): void {
     this.#counters["hanime.picks.served"] =
       (this.#counters["hanime.picks.served"] ?? 0) + count;
+  }
+
+  hentaihavenCatalogueLoaded(size: number): void {
+    this.#incr("hentaihaven.catalogue_loads");
+    this.#counters["hentaihaven.catalogue_size"] = size;
+  }
+
+  hentaihavenPickServed(count = 1): void {
+    this.#counters["hentaihaven.picks.served"] =
+      (this.#counters["hentaihaven.picks.served"] ?? 0) + count;
+  }
+
+  hentaihavenChallengeBlocked(): void {
+    this.#incr("hentaihaven.challenge_blocks");
   }
 
   catalogueSize(mode: string, size: number): void {

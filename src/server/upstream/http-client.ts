@@ -273,6 +273,7 @@ export class JsonHttpClient {
     if (url.includes("/api/v2/galleries/")) return "detail";
     if (url.includes("/api/v2/cdn")) return "cdn";
     if (url.includes("search_hvs")) return "hanime-index";
+    if (url.includes("hentaihaven.")) return "hentaihaven-listing";
     return "other";
   }
 
@@ -415,5 +416,83 @@ export class JsonHttpClient {
     throw new Error(
       `Could not retrieve data after retries: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
     );
+  }
+
+  /** GET HTML/text with the same cooldown + budget isolation as
+   * getJson. One retry on 5xx/network only; 403/429 enter cooldown
+   * immediately (Cloudflare challenges must never be hammered). */
+  async getText(url: string): Promise<string> {
+    this.#checkCooldown();
+    const endpointClass = JsonHttpClient.endpointClass(url);
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await this.#consumeBudgetToken(null);
+      let response: TransportResponse;
+      try {
+        response = await this.#getTransport().get(
+          url,
+          {
+            "User-Agent": USER_AGENT,
+            Accept: "text/html,application/xhtml+xml",
+            "Accept-Encoding": "gzip",
+          },
+          REQUEST_TIMEOUT_SECONDS,
+        );
+      } catch (error) {
+        this.#metrics?.upstreamCall(endpointClass, "network_error");
+        if (attempt < 2) {
+          await this.#sleep(this.#retryDelay(attempt));
+          continue;
+        }
+        throw new UpstreamTransientError(
+          `Could not connect to the site: ${error instanceof Error ? error.message : String(error)}`,
+          "transport",
+        );
+      }
+      const statusCode = response.statusCode;
+      this.#metrics?.upstreamCall(
+        endpointClass,
+        `${Math.floor(statusCode / 100)}xx`,
+      );
+      const text =
+        typeof response.content === "string"
+          ? response.content
+          : new TextDecoder("utf-8").decode(response.content);
+      if (statusCode === 200) {
+        this.lastSuccessAt = this.#wallClock();
+        this.#clearCooldown();
+        return text;
+      }
+      if (statusCode === 403) {
+        this.#setCooldown(this.#forbiddenCooldownSeconds);
+        throw new UpstreamBlocked(this.#forbiddenCooldownSeconds);
+      }
+      if (statusCode === 429) {
+        this.#metrics?.upstreamRateLimited();
+        const retryAfter = JsonHttpClient.retryAfterSeconds(
+          response.headers,
+          this.#wallClock,
+        );
+        const cooldown = Math.min(
+          MAX_COOLDOWN_SECONDS,
+          Math.max(retryAfter ?? 0, this.#cooldownDefaultSeconds),
+        );
+        this.#setCooldown(cooldown);
+        throw new UpstreamBlocked(cooldown);
+      }
+      if (statusCode >= 500 && attempt < 2) {
+        await this.#sleep(this.#retryDelay(attempt));
+        continue;
+      }
+      if (statusCode >= 500) {
+        throw new UpstreamTransientError(
+          `Could not retrieve data from the site: HTTP ${statusCode}`,
+          "http_5xx",
+        );
+      }
+      throw new Error(
+        `Could not retrieve data from the site: HTTP ${statusCode}`,
+      );
+    }
+    throw new Error("Could not retrieve data from the site.");
   }
 }

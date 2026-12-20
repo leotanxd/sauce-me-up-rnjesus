@@ -21,6 +21,7 @@ const sauce = (id: number): Sauce => ({
 const emptySeen = (): SeenLists => ({
   nhentai: { random: [], popular: [] },
   hanime: { random: [], popular: [] },
+  hentaihaven: { random: [], popular: [] },
 })
 
 function start(seen: SeenLists = emptySeen()): FeedMachineState {

@@ -29,7 +29,7 @@ export interface LegacyQueryOptions {
 }
 
 /** Legacy ?window= semantics: only with mode=popular, hanime only
- * "all", and rejected while the feed-quality kill switch is off.
+ * "all" for video sources, and rejected while the feed-quality kill switch is off.
  * Absent window = legacy behaviour, byte-identical. */
 function resolveWindow(
   searchParams: URLSearchParams,
@@ -54,11 +54,11 @@ function resolveWindow(
       msg: "window is only valid with mode 'popular'",
       input: window,
     });
-  } else if (source === "hanime" && window !== "all") {
+  } else if (source !== "nhentai" && window !== "all") {
     issues.push({
       type: "value_error",
       loc: ["query", "window"],
-      msg: "Hanime only supports the 'all' popular window",
+      msg: "Video sources only support the 'all' popular window",
       input: window,
     });
   }

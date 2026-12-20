@@ -57,7 +57,7 @@ export const MAX_PAGES = 999
 /** Client-side filter state for one source. Tag lists are always
  * present (possibly empty); scalar fields are absent when unset.
  * `language` is present for nhentai (default english) and absent
- * for hanime, which has no language filter. */
+ * for video sources, which have no language filter. */
 export interface FeedFilters {
   includeTags: string[]
   excludeTags: string[]
@@ -103,6 +103,10 @@ export function defaultFiltersBySource(): FiltersBySource {
       filters: defaultFilters("hanime"),
       popularWindow: DEFAULT_POPULAR_WINDOW,
     },
+    hentaihaven: {
+      filters: defaultFilters("hentaihaven"),
+      popularWindow: DEFAULT_POPULAR_WINDOW,
+    },
   }
 }
 
@@ -145,7 +149,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Strict sanitizer for untrusted filter data (localStorage, server
  * echoes): unknown keys dropped, fields that do not apply to the
- * source dropped (hanime keeps tag/brand only; nhentai drops
+ * source dropped (video sources keep tag/brand only; nhentai drops
  * brand), tags normalized/deduped/capped, a tag in both lists is
  * kept only as excluded (never show what was excluded), page range
  * clamped and dropped when inverted, language validated against
@@ -163,7 +167,7 @@ export function sanitizeFilters(
     includeTags: includeTags.filter((tag) => !excluded.has(tag)),
     excludeTags,
   }
-  if (source === "hanime") {
+  if (source !== "nhentai") {
     const brand = sanitizeText(record.brand)
     if (brand) filters.brand = brand
     return filters
@@ -193,7 +197,7 @@ export function sanitizePopularWindow(value: unknown): PopularWindow {
 export function sanitizeFiltersBySource(value: unknown): FiltersBySource {
   const record = isRecord(value) ? value : {}
   const result = defaultFiltersBySource()
-  for (const source of ["nhentai", "hanime"] as const) {
+  for (const source of ["nhentai", "hanime", "hentaihaven"] as const) {
     const bucket = isRecord(record[source]) ? record[source] : {}
     result[source] = {
       filters: sanitizeFilters(bucket.filters, source),
@@ -264,7 +268,7 @@ export function toWireFilters(
   const wire: FeedFiltersWire = {}
   if (clean.includeTags.length > 0) wire.includeTags = clean.includeTags
   if (clean.excludeTags.length > 0) wire.excludeTags = clean.excludeTags
-  if (source === "hanime") {
+  if (source !== "nhentai") {
     if (clean.brand) wire.brand = clean.brand
   } else {
     if (clean.language && clean.language !== DEFAULT_LANGUAGE) {
@@ -301,7 +305,7 @@ export interface ChannelIdentity {
 
 /**
  * The window only shapes the channel when it is actually sent:
- * popular mode on nhentai. In random mode (or on hanime, which has
+ * popular mode on nhentai. In random mode (or on video sources, which have
  * no window UI) a stored non-default window must not split the
  * channel — it takes effect when Popular is selected.
  */

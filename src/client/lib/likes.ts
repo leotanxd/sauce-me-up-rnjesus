@@ -11,13 +11,17 @@ type Likes = Record<FeedSource, number[]>
 function load(): Likes {
   try {
     const raw = localStorage.getItem(KEY)
-    if (!raw) return { nhentai: [], hanime: [] }
+    if (!raw) return { nhentai: [], hanime: [], hentaihaven: [] }
     const parsed = JSON.parse(raw) as Partial<Likes>
     const clean = (v: unknown) =>
       Array.isArray(v) ? v.filter((n): n is number => typeof n === "number") : []
-    return { nhentai: clean(parsed.nhentai), hanime: clean(parsed.hanime) }
+    return {
+      nhentai: clean(parsed.nhentai),
+      hanime: clean(parsed.hanime),
+      hentaihaven: clean(parsed.hentaihaven),
+    }
   } catch {
-    return { nhentai: [], hanime: [] }
+    return { nhentai: [], hanime: [], hentaihaven: [] }
   }
 }
 

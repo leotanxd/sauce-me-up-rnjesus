@@ -1,4 +1,4 @@
-import type { BatchOut, FeedCreateRequest, FeedFilters, FeedItem, FeedMode, FeedSource, HanimeItem, PagesOut, PopularWindow, SauceOut } from "./api-types.js";
+import type { BatchOut, FeedCreateRequest, FeedFilters, FeedItem, FeedMode, FeedSource, HanimeItem, HentaiHavenItem, VideoItem, PagesOut, PopularWindow, SauceOut } from "./api-types.js";
 
 export type { FeedCreateRequest, FeedFilters, PopularWindow };
 import { MAX_BATCH_SIZE, MAX_GALLERY_ID, MIN_BATCH_SIZE } from "./constants.js";
@@ -37,7 +37,7 @@ export function parseFeedMode(raw: string | null): ParseResult<FeedMode> {
 }
 
 export function isFeedSource(value: unknown): value is FeedSource {
-  return value === "nhentai" || value === "hanime";
+  return value === "nhentai" || value === "hanime" || value === "hentaihaven";
 }
 
 export function parseFeedSource(raw: string | null): ParseResult<FeedSource> {
@@ -49,9 +49,9 @@ export function parseFeedSource(raw: string | null): ParseResult<FeedSource> {
       {
         type: "enum",
         loc: ["query", "source"],
-        msg: "Input should be 'nhentai' or 'hanime'",
+        msg: "Input should be 'nhentai', 'hanime' or 'hentaihaven'",
         input: raw,
-        ctx: { expected: "'nhentai' or 'hanime'" },
+        ctx: { expected: "'nhentai', 'hanime' or 'hentaihaven'" },
       },
     ],
   };
@@ -191,11 +191,11 @@ export function isSauceOut(value: unknown): value is SauceOut {
   );
 }
 
-export function isHanimeItemOut(value: unknown): value is HanimeItem {
+export function isVideoItemOut(value: unknown): value is VideoItem {
   return (
     isRecord(value) &&
-    value.kind === "hanime" &&
-    value.source === "hanime" &&
+    ((value.kind === "hanime" && value.source === "hanime") ||
+      (value.kind === "hentaihaven" && value.source === "hentaihaven")) &&
     Number.isInteger(value.id) &&
     typeof value.slug === "string" &&
     typeof value.title === "string" &&
@@ -212,8 +212,18 @@ export function isHanimeItemOut(value: unknown): value is HanimeItem {
   );
 }
 
+export function isHanimeItemOut(value: unknown): value is HanimeItem {
+  return isVideoItemOut(value) && value.kind === "hanime";
+}
+
+export function isHentaiHavenItemOut(
+  value: unknown,
+): value is HentaiHavenItem {
+  return isVideoItemOut(value) && value.kind === "hentaihaven";
+}
+
 export function isFeedItemOut(value: unknown): value is FeedItem {
-  return isHanimeItemOut(value) || isSauceOut(value);
+  return isVideoItemOut(value) || isSauceOut(value);
 }
 
 export function isBatchOut(value: unknown): value is BatchOut {
@@ -461,25 +471,25 @@ export function validateFeedCreateSemantics(
       issues.push(
         issue("value_error", ["body", "popularWindow"], "popularWindow is only valid with mode 'popular'", request.popularWindow),
       );
-    } else if (request.source === "hanime" && request.popularWindow !== "all") {
+    } else if (request.source !== "nhentai" && request.popularWindow !== "all") {
       issues.push(
-        issue("value_error", ["body", "popularWindow"], "Hanime only supports the 'all' popular window", request.popularWindow),
+        issue("value_error", ["body", "popularWindow"], "Video sources only support the 'all' popular window", request.popularWindow),
       );
     }
   }
   const filters = request.filters;
   if (filters) {
-    if (request.source === "hanime") {
+    if (request.source !== "nhentai") {
       for (const field of ["language", "minPages", "maxPages", "artist", "group", "parody", "character"] as const) {
         if (filters[field] !== undefined) {
           issues.push(
-            issue("value_error", ["body", "filters", field], `${field} is not supported for the hanime source`, filters[field]),
+            issue("value_error", ["body", "filters", field], `${field} is not supported for the ${request.source} source`, filters[field]),
           );
         }
       }
     } else if (filters.brand !== undefined) {
       issues.push(
-        issue("value_error", ["body", "filters", "brand"], "brand is only supported for the hanime source", filters.brand),
+        issue("value_error", ["body", "filters", "brand"], "brand is only supported for video sources", filters.brand),
       );
     }
   }
@@ -519,8 +529,8 @@ export function parseFeedCreateBody(
     if (isFeedSource(value.source)) source = value.source;
     else {
       issues.push(
-        issue("enum", ["body", "source"], "Input should be 'nhentai' or 'hanime'", value.source, {
-          expected: "'nhentai' or 'hanime'",
+        issue("enum", ["body", "source"], "Input should be 'nhentai', 'hanime' or 'hentaihaven'", value.source, {
+          expected: "'nhentai', 'hanime' or 'hentaihaven'",
         }),
       );
     }

@@ -12,12 +12,13 @@ export const SOURCES: Array<{
 }> = [
   { id: "nhentai", label: "nhentai", description: "Image galleries" },
   { id: "hanime", label: "hanime", description: "Random videos" },
+  { id: "hentaihaven", label: "hentaihaven", description: "Random videos" },
 ]
 
 export function loadSource(): FeedSource {
   try {
     const raw = window.localStorage.getItem(SOURCE_STORAGE_KEY)
-    return raw === "hanime" ? "hanime" : "nhentai"
+    return raw === "hanime" || raw === "hentaihaven" ? raw : "nhentai"
   } catch {
     return "nhentai"
   }

@@ -24,12 +24,13 @@ export const SEEN_CAP = 500
 export type SeenLists = Record<FeedSource, Record<FeedMode, number[]>>
 
 const MODES: FeedMode[] = ["random", "popular"]
-const SOURCES: FeedSource[] = ["nhentai", "hanime"]
+const SOURCES: FeedSource[] = ["nhentai", "hanime", "hentaihaven"]
 
 function emptySeen(): SeenLists {
   return {
     nhentai: { random: [], popular: [] },
     hanime: { random: [], popular: [] },
+    hentaihaven: { random: [], popular: [] },
   }
 }
 
@@ -133,6 +134,10 @@ export function saveSeen(seen: SeenLists): void {
       hanime: {
         random: capSeen(seen.hanime.random),
         popular: capSeen(seen.hanime.popular),
+      },
+      hentaihaven: {
+        random: capSeen(seen.hentaihaven.random),
+        popular: capSeen(seen.hentaihaven.popular),
       },
     }
     window.localStorage.setItem(SEEN_STORAGE_KEY, JSON.stringify(capped))

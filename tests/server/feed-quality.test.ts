@@ -542,6 +542,7 @@ describe("SaucePicker dedupe + filtered + similar", () => {
     const manager = new FeedSessionManager({
       nhentai: picker,
       hanime: picker,
+      hentaihaven: picker,
       settings: createSettings(),
       clock: new FakeClock().clock,
       logger: silentLogger,
@@ -571,6 +572,7 @@ describe("SaucePicker dedupe + filtered + similar", () => {
     const manager = new FeedSessionManager({
       nhentai: picker,
       hanime: picker,
+      hentaihaven: picker,
       settings: createSettings(),
       logger: silentLogger,
     });
@@ -606,6 +608,7 @@ describe("SaucePicker dedupe + filtered + similar", () => {
     const manager = new FeedSessionManager({
       nhentai: picker,
       hanime: picker,
+      hentaihaven: picker,
       settings: createSettings(),
       logger: silentLogger,
     });
@@ -654,6 +657,7 @@ function makeManager(settings: Partial<Settings> = {}) {
   const manager = new FeedSessionManager({
     nhentai,
     hanime,
+    hentaihaven: hanime,
     settings: createSettings(settings),
     logger: silentLogger,
   });
@@ -874,6 +878,7 @@ describe("Hanime filters + similar", () => {
     const manager = new FeedSessionManager({
       nhentai: new StubSource(),
       hanime,
+      hentaihaven: hanime,
       settings: createSettings(),
       logger: silentLogger,
     });

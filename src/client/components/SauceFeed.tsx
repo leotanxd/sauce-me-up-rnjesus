@@ -8,7 +8,7 @@ import {
 import SauceCard from "./SauceCard"
 import HanimeCard from "./HanimeCard"
 import SourceSwitcher from "./SourceSwitcher"
-import { isHanimeItem, type FeedSource } from "../../shared/api-types"
+import { isVideoItem, type FeedSource } from "../../shared/api-types"
 import LoadingGirl from "./LoadingGirl"
 import ModeToggle from "./ModeToggle"
 import FilterPanel, { FiltersPill } from "./FilterPanel"
@@ -103,7 +103,7 @@ export default function SauceFeed() {
       firstSourceRef.current = false
       return
     }
-    setAnnouncement(source === "hanime" ? "hanime video feed" : "nhentai sauce feed")
+    setAnnouncement(source === "nhentai" ? "nhentai sauce feed" : `${source} video feed`)
   }, [source])
   // A 503 wait announces ONCE, when it starts — ordinary prefetch
   // starts/stops are never announced (every card would chatter).
@@ -123,7 +123,7 @@ export default function SauceFeed() {
   // images keep SauceCard's 700 ms dwell rule.
   useEffect(() => {
     const directOf = (item: (typeof items)[number]) =>
-      isHanimeItem(item)
+      isVideoItem(item)
         ? (item.coverUrl ?? item.posterUrl)
         : (item.thumbnailUrl ?? item.firstImageUrl)
     const blurredOf = (item: (typeof items)[number]) =>
@@ -325,8 +325,8 @@ export default function SauceFeed() {
   )
 
   const mainLabel = similarTo
-    ? `More like #${similarTo.id} ${source === "hanime" ? "hanime video" : "sauce"} feed`
-    : `${popular ? "Popular" : "Random"} ${source === "hanime" ? "hanime video" : "sauce"} feed`
+    ? `More like #${similarTo.id} ${source === "nhentai" ? "sauce" : `${source} video`} feed`
+    : `${popular ? "Popular" : "Random"} ${source === "nhentai" ? "sauce" : `${source} video`} feed`
 
   if (!items.length) {
     return (
@@ -355,9 +355,9 @@ export default function SauceFeed() {
         ) : (
           <LoadingGirl
             label={
-              source === "hanime"
-                ? "Loading your first video…"
-                : "Loading your first sauce…"
+              source === "nhentai"
+                ? "Loading your first sauce…"
+                : "Loading your first video…"
             }
           />
         )}
@@ -436,7 +436,7 @@ export default function SauceFeed() {
               className="sauce-card"
               aria-hidden="true"
             />
-          ) : isHanimeItem(sauce) ? (
+          ) : isVideoItem(sauce) ? (
             <HanimeCard
               key={`${source}:${sauce.id}`}
               item={sauce}
@@ -480,9 +480,9 @@ export default function SauceFeed() {
               label={
                 waitSeconds !== null
                   ? `Source is busy — retrying in ~${waitSeconds}s`
-                  : source === "hanime"
-                    ? "Loading next video…"
-                    : "Loading next sauce…"
+                  : source === "nhentai"
+                    ? "Loading next sauce…"
+                    : "Loading next video…"
               }
             />
           </div>

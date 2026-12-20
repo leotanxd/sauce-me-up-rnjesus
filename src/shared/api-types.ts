@@ -3,19 +3,19 @@
 export type FeedMode = "random" | "popular";
 
 /** Feed sources selectable in the top-left switcher. */
-export type FeedSource = "nhentai" | "hanime";
+export type FeedSource = "nhentai" | "hanime" | "hentaihaven";
 
 /** Popular chart window (feed quality). Only meaningful with
  * mode:"popular" on nhentai; "week" is the legacy default and is
- * omitted on the wire by the client. Hanime accepts only "all". */
+ * omitted on the wire by the client. Video sources accept only "all". */
 export type PopularWindow = "today" | "week" | "month" | "all";
 
 /** Feed filters (feed quality). All fields optional; the server
  * canonicalizes (trim/lowercase/dedupe/sort tags) and echoes the
  * canonical form back as `appliedFilters`. Applicability:
  * language/minPages/maxPages/artist/group/parody/character are
- * nhentai-only (422 for hanime); brand is hanime-only (422 for
- * nhentai); include/exclude tags apply to both. Language defaults
+ * nhentai-only (422 for video sources); brand is video-only
+ * (422 for nhentai); include/exclude tags apply to all. Language defaults
  * to "english" (allowlist english/japanese/chinese/korean). */
 export interface FeedFilters {
   includeTags?: string[];
@@ -64,15 +64,16 @@ export interface Sauce {
 
 export type SauceOut = Sauce;
 
-/** One hanime.tv catalogue entry (catalogue-only source: poster
- * card, tap opens the video page on hanime.tv; no in-app playback). */
-export interface HanimeItem {
-  kind: "hanime";
-  source: "hanime";
+/** One video catalogue entry (catalogue-only sources: poster
+ * card, tap opens the video page on the source site; no in-app
+ * playback for hanime.tv or hentaihaven.xxx). */
+export interface VideoItemBase {
+  kind: "hanime" | "hentaihaven";
+  source: "hanime" | "hentaihaven";
   id: number;
   slug: string;
   title: string;
-  /** https://hanime.tv/videos/hentai/{slug} */
+  /** Public video/series page on the source site. */
   url: string;
   posterUrl: string | null;
   coverUrl: string | null;
@@ -85,7 +86,23 @@ export interface HanimeItem {
   cardUrl?: string;
 }
 
-export type FeedItem = SauceOut | HanimeItem;
+export interface HanimeItem extends VideoItemBase {
+  kind: "hanime";
+  source: "hanime";
+}
+
+export interface HentaiHavenItem extends VideoItemBase {
+  kind: "hentaihaven";
+  source: "hentaihaven";
+}
+
+export type VideoItem = HanimeItem | HentaiHavenItem;
+export type FeedItem = SauceOut | VideoItem;
+
+export function isVideoItem(item: FeedItem): item is VideoItem {
+  const kind = (item as VideoItem).kind;
+  return kind === "hanime" || kind === "hentaihaven";
+}
 
 export function isHanimeItem(item: FeedItem): item is HanimeItem {
   return (item as HanimeItem).kind === "hanime";

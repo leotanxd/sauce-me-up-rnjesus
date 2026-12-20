@@ -16,6 +16,7 @@ beforeEach(() => {
 const lists = (random: number[] = [], popular: number[] = []) => ({
   nhentai: { random, popular },
   hanime: { random: [] as number[], popular: [] as number[] },
+  hentaihaven: { random: [] as number[], popular: [] as number[] },
 })
 
 describe("seenSauce persistence", () => {

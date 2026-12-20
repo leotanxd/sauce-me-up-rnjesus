@@ -28,6 +28,15 @@ export interface Settings {
   hanimeCacheTtlSeconds: number;
   hanimeBudgetRatePerMinute: number | null;
   hanimeBudgetBurst: number;
+  /** HentaiHaven catalogue source: kill switch
+   * (HENTAIHAVEN_ENABLED=0), base URL, aggressive cache TTL,
+   * listing pages per refresh, and its OWN low-rate budget. */
+  hentaihavenEnabled: boolean;
+  hentaihavenBaseUrl: string;
+  hentaihavenCacheTtlSeconds: number;
+  hentaihavenListingPages: number;
+  hentaihavenBudgetRatePerMinute: number | null;
+  hentaihavenBudgetBurst: number;
   /** Sampled nhentai catalogue index (slice 1): kill switch
    * (CATALOGUE_INDEX_ENABLED=0 = pure legacy behaviour), sampled
    * targets/TTLs, and the spare-budget sampler limits. */
@@ -89,6 +98,12 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   hanimeCacheTtlSeconds: 3600,
   hanimeBudgetRatePerMinute: 20,
   hanimeBudgetBurst: 5,
+  hentaihavenEnabled: true,
+  hentaihavenBaseUrl: "https://hentaihaven.xxx",
+  hentaihavenCacheTtlSeconds: 21_600,
+  hentaihavenListingPages: 8,
+  hentaihavenBudgetRatePerMinute: 12,
+  hentaihavenBudgetBurst: 8,
   catalogueIndexEnabled: true,
   catalogueRandomTarget: 2500,
   cataloguePopularTarget: 250,
@@ -124,6 +139,12 @@ export function createSettings(overrides: Partial<Settings> = {}): Settings {
   }
   if (process.env.FEED_QUALITY_ENABLED !== undefined) {
     env.feedQualityEnabled = process.env.FEED_QUALITY_ENABLED !== "0";
+  }
+  if (process.env.HENTAIHAVEN_ENABLED !== undefined) {
+    env.hentaihavenEnabled = process.env.HENTAIHAVEN_ENABLED !== "0";
+  }
+  if (process.env.HANIME_ENABLED !== undefined) {
+    env.hanimeEnabled = process.env.HANIME_ENABLED !== "0";
   }
   if (process.env.VISITOR_COUNTING_ENABLED !== undefined) {
     env.visitorCountingEnabled =

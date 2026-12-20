@@ -117,6 +117,8 @@ export const DEFAULT_ALLOW_HOSTS: readonly string[] = [
   "*.freeanimehentai.net",
   "htv-services.com",
   "*.htv-services.com",
+  "hentaihaven.xxx",
+  "*.hentaihaven.xxx",
 ];
 
 const MAX_REGISTERED_HOSTS = 128;

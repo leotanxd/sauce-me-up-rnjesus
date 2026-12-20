@@ -42,6 +42,7 @@ import { NhentaiClient, type UpstreamClient } from "./upstream/client.js";
 import { JsonHttpClient } from "./upstream/http-client.js";
 import { SearchPool } from "./upstream/pools.js";
 import { HanimePicker } from "./upstream/hanime.js";
+import { HentaiHavenPicker } from "./upstream/hentaihaven.js";
 import { CatalogueIndex } from "./upstream/catalogue-index.js";
 import { handleImageRequest } from "./img/index.js";
 import { clientIpForCounting, VisitorCounter } from "./visitors.js";
@@ -51,6 +52,7 @@ export interface CreateAppOptions {
   client?: UpstreamClient;
   picker?: SaucePicker;
   hanimePicker?: HanimePicker;
+  hentaihavenPicker?: HentaiHavenPicker;
   catalogue?: CatalogueIndex | null;
   feedSessions?: FeedSessionManager;
   metrics?: Metrics | null;
@@ -68,6 +70,7 @@ export interface SauceApp {
   client: UpstreamClient;
   picker: SaucePicker;
   hanimePicker: HanimePicker;
+  hentaihavenPicker: HentaiHavenPicker;
   catalogue: CatalogueIndex | null;
   feedSessions: FeedSessionManager;
   metrics: Metrics | null;
@@ -199,11 +202,37 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       clock,
     });
 
+  // HentaiHaven catalogue source: isolated client/budget/cooldown.
+  const hentaihavenPicker =
+    options.hentaihavenPicker ??
+    new HentaiHavenPicker({
+      http: new JsonHttpClient({
+        cooldownDefaultSeconds: settings.upstreamCooldownDefaultSeconds,
+        forbiddenCooldownSeconds: settings.upstreamForbiddenCooldownSeconds,
+        budgetRatePerMinute: settings.hentaihavenBudgetRatePerMinute,
+        budgetBurst: settings.hentaihavenBudgetBurst,
+        metrics,
+        logger,
+        clock,
+      }),
+      baseUrl: settings.hentaihavenBaseUrl,
+      listingPages: settings.hentaihavenListingPages,
+      cacheTtlSeconds: settings.hentaihavenCacheTtlSeconds,
+      recentMax: settings.recentMax,
+      enabled: settings.hentaihavenEnabled,
+      feedQualityEnabled: settings.feedQualityEnabled,
+      upstream502Text: settings.upstream502Text,
+      metrics,
+      logger,
+      clock,
+    });
+
   const feedSessions =
     options.feedSessions ??
     new FeedSessionManager({
       nhentai: picker,
       hanime: hanimePicker,
+      hentaihaven: hentaihavenPicker,
       settings,
       metrics,
       logger,
@@ -305,7 +334,9 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
               200,
               source === "hanime"
                 ? await hanimePicker.nextSingle(mode, window)
-                : await picker.nextSingle(mode, window),
+                : source === "hentaihaven"
+                  ? await hentaihavenPicker.nextSingle(mode, window)
+                  : await picker.nextSingle(mode, window),
             );
             return;
           }
@@ -317,7 +348,9 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
             const batch =
               source === "hanime"
                 ? await hanimePicker.batch(n, mode, { window })
-                : await picker.batch(n, mode, { window });
+                : source === "hentaihaven"
+                  ? await hentaihavenPicker.batch(n, mode, { window })
+                  : await picker.batch(n, mode, { window });
             // Internal exhausted flag never leaks into the legacy
             // BatchOut shape.
             sendJson(req, res, 200, {
@@ -448,6 +481,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     catalogue?.close();
     await client.close?.();
     await hanimePicker.close();
+    await hentaihavenPicker.close();
   };
 
   return {
@@ -457,6 +491,7 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
     client,
     picker,
     hanimePicker,
+    hentaihavenPicker,
     catalogue,
     feedSessions,
     metrics,

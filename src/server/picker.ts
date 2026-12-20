@@ -802,6 +802,7 @@ export interface FeedCandidateSource {
 export interface FeedSessionManagerOptions {
   nhentai: FeedCandidateSource;
   hanime: FeedCandidateSource;
+  hentaihaven: FeedCandidateSource;
   settings: Settings;
   metrics?: Metrics | null;
   clock?: Clock;
@@ -830,7 +831,11 @@ export class FeedSessionManager {
   #createSlots: number;
 
   constructor(options: FeedSessionManagerOptions) {
-    this.#sources = { nhentai: options.nhentai, hanime: options.hanime };
+    this.#sources = {
+      nhentai: options.nhentai,
+      hanime: options.hanime,
+      hentaihaven: options.hentaihaven,
+    };
     this.#settings = options.settings;
     this.#metrics = options.metrics ?? null;
     this.#clock = options.clock ?? monotonicSeconds;
@@ -883,6 +888,14 @@ export class FeedSessionManager {
         "Retry-After": "3600",
       });
     }
+    if (
+      request.source === "hentaihaven" &&
+      !this.#settings.hentaihavenEnabled
+    ) {
+      throw new HttpError(503, "HentaiHaven source is disabled.", {
+        "Retry-After": "3600",
+      });
+    }
     if (this.#createSlots <= 0) {
       throw new HttpError(503, "The service is busy. Please retry shortly.", {
         "Retry-After": "3",
@@ -924,7 +937,7 @@ export class FeedSessionManager {
         finiteSource:
           request.similarTo !== undefined ||
           (request.source === "nhentai" && isFiltering(request.filters)) ||
-          (request.source === "hanime" &&
+          (request.source !== "nhentai" &&
             Boolean(
               request.filters?.includeTags?.length ||
                 request.filters?.excludeTags?.length ||
@@ -1099,7 +1112,11 @@ export class FeedSessionManager {
     target: number,
     maxChunk: number,
   ): Promise<void> {
-    if (session.source === "hanime" && !this.#settings.hanimeEnabled) {
+    if (
+      (session.source === "hanime" && !this.#settings.hanimeEnabled) ||
+      (session.source === "hentaihaven" &&
+        !this.#settings.hentaihavenEnabled)
+    ) {
       // Kill switch flipped mid-session: drain, then exhausted.
       session.exhausted = true;
       return;

@@ -1,8 +1,9 @@
 # Sauce Me Up, RNJesus
 
 A TikTok-style vertical feed of random English-language sauces — or
-the currently popular ones, if you'd rather. Two sources:
-**nhentai** galleries and **hanime** videos, switchable from the
+the currently popular ones, if you'd rather. Three sources:
+**nhentai** galleries, **hanime** videos, and **hentaihaven**
+videos, switchable from the
 top-left pill. Every visit serves up
 different galleries, one full-screen card at a time — no account, no
 setup, no tracking, and leaves no individual page traces on your browser history, so just scroll.
@@ -24,11 +25,12 @@ it's working.)
 
 - **Random | Popular modes** — draw from the whole catalogue, or
   from what's popular today, this week, this month, or all time.
-- **Two sources** — nhentai galleries (paged in-card) and hanime
-  videos (catalogue feed; the ↗ Source button opens hanime.tv).
-  Each source keeps its own feed, mode, and likes.
+- **Three sources** — nhentai galleries (paged in-card), hanime
+  videos, and hentaihaven videos (catalogue feeds; the ↗ Source
+  button opens the video page on the source site). Each source
+  keeps its own feed, mode, and likes.
 - **Filters** — include/exclude tags, language, page count (and
-  artist/group/parody/character on nhentai; brand/tags on hanime),
+  artist/group/parody/character on nhentai; brand/studio + tags on video sources),
   applied as a fresh feed from the filters panel.
 - **Heart likes** — tap the heart to like a sauce; likes persist
   in your browser per source.
@@ -61,7 +63,7 @@ it's working.)
 - **Uniform icon controls** — every button is the same size,
   scaling with the screen (44–64px), sized for thumbs on mobile
   and easy clicking on desktop. Only the category switches
-  (nhentai/hanime, Random | Popular) carry words.
+  (nhentai/hanime/hentaihaven, Random | Popular) carry words.
 - **Feed windowing** — only the cards near the one you're viewing
   are mounted, so long sessions stay light and smooth.
 - A loading animation while the next sauce loads.
@@ -85,7 +87,7 @@ it's working.)
 | Tap the title | Expand a condensed title; tap again to collapse |
 | **↗ Source** button | Open the gallery/video at the source site |
 | Heart button | Like / unlike the current sauce |
-| Source pill (top-left) | Switch between nhentai and hanime |
+| Source pill (top-left) | Switch between nhentai, hanime, and hentaihaven |
 | Filters button (top-right) | Open the filters panel |
 
 Things to know:

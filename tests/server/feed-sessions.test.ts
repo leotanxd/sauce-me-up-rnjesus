@@ -52,6 +52,7 @@ function makeManager(
   const manager = new FeedSessionManager({
     nhentai,
     hanime,
+    hentaihaven: hanime,
     settings: fullSettings,
     metrics,
     clock: clock.clock,
