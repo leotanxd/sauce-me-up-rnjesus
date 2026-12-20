@@ -47,8 +47,18 @@ export interface Settings {
   cataloguePopularTtlSeconds: number;
   catalogueSamplerMaxPerMinute: number;
   catalogueSamplerMinBucketLevel: number;
+  /** Cold-phase sampler priority: while a channel is below
+   * catalogueSamplerColdTargetEntries the sampler may spend up to
+   * this many tokens/min and is exempt from the 60s
+   * pick-waited-on-budget gate (cooldown + bucket floor still
+   * apply), so a freshly booted index actually fills instead of
+   * starving behind the spare-budget rules. */
+  catalogueSamplerColdMaxPerMinute: number;
+  catalogueSamplerColdTargetEntries: number;
   /** Below this many entries the index is not served from; the
-   * legacy SearchPool path covers the gap. */
+   * legacy SearchPool path covers the gap. Must stay at/below the
+   * boot warm-up seed (25 popular, ~50 random) or the index never
+   * serves from boot and every card pays a legacy detail token. */
   catalogueMinEntries: number;
   /** Feed sessions (slice 2): kill switch
    * (FEED_SESSIONS_ENABLED=0 = create returns 503, client falls
@@ -111,7 +121,9 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   cataloguePopularTtlSeconds: 3600,
   catalogueSamplerMaxPerMinute: 2,
   catalogueSamplerMinBucketLevel: 3,
-  catalogueMinEntries: 100,
+  catalogueSamplerColdMaxPerMinute: 6,
+  catalogueSamplerColdTargetEntries: 250,
+  catalogueMinEntries: 25,
   feedSessionsEnabled: true,
   feedReadyWindow: 12,
   feedLowWaterMark: 8,

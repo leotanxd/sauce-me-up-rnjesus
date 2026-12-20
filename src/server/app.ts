@@ -138,6 +138,8 @@ export function createApp(options: CreateAppOptions = {}): SauceApp {
       popularTtlSeconds: settings.cataloguePopularTtlSeconds,
       samplerMaxPerMinute: settings.catalogueSamplerMaxPerMinute,
       samplerMinBucketLevel: settings.catalogueSamplerMinBucketLevel,
+      samplerColdMaxPerMinute: settings.catalogueSamplerColdMaxPerMinute,
+      samplerColdTargetEntries: settings.catalogueSamplerColdTargetEntries,
       minEntries: settings.catalogueMinEntries,
       metrics,
       logger,

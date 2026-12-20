@@ -7,7 +7,11 @@
  * metadata (title/thumb/cover already in the search payload) with
  * detail fetched lazily at reveal/page-browse time, which is what
  * actually moves the quota ceiling: buffer refills cost zero
- * upstream. The sampler spends only spare budget (see sampleOnce)
+ * upstream. The sampler spends spare budget once warm, but gets
+ * priority while a channel is cold (below the cold target — see
+ * sampleOnce): with minEntries at the warm-up seed size the index
+ * serves from boot, and the cold sampler fills the deck before
+ * the no-repeat window can exhaust it into the legacy path.
  * and SearchPool remains the fallback whenever the index is cold,
  * small, exhausted into the no-repeat window, or disabled via
  * CATALOGUE_INDEX_ENABLED=0 (pure legacy behaviour).
@@ -67,6 +71,11 @@ export interface CatalogueIndexOptions {
   popularWindowTtlSeconds?: Partial<Record<PopularWindow, number>>;
   samplerMaxPerMinute?: number;
   samplerMinBucketLevel?: number;
+  /** Cold-phase sampler rate cap (default 6/min) and the entry
+   * count below which a channel counts as cold (default 250,
+   * capped at the channel target). */
+  samplerColdMaxPerMinute?: number;
+  samplerColdTargetEntries?: number;
   minEntries?: number;
   metrics?: Metrics | null;
   clock?: Clock;
@@ -122,6 +131,8 @@ export class CatalogueIndex {
   readonly #ttls: Record<CatalogueChannel, number>;
   readonly #samplerMaxPerMinute: number;
   readonly #samplerMinBucketLevel: number;
+  readonly #samplerColdMaxPerMinute: number;
+  readonly #samplerColdTargetEntries: number;
   readonly #minEntries: number;
   readonly #metrics: Metrics | null;
   readonly #clock: Clock;
@@ -175,7 +186,12 @@ export class CatalogueIndex {
     };
     this.#samplerMaxPerMinute = options.samplerMaxPerMinute ?? 2;
     this.#samplerMinBucketLevel = options.samplerMinBucketLevel ?? 3;
-    this.#minEntries = options.minEntries ?? 100;
+    this.#samplerColdMaxPerMinute = options.samplerColdMaxPerMinute ?? 6;
+    this.#samplerColdTargetEntries = options.samplerColdTargetEntries ?? 250;
+    // Default matches the boot warm-up seed (25 popular / ~50
+    // random): a higher floor means the index never serves from
+    // boot and every card pays a legacy detail token.
+    this.#minEntries = options.minEntries ?? 25;
     this.#metrics = options.metrics ?? null;
     this.#clock = options.clock ?? monotonicSeconds;
     this.#random = options.random ?? Math.random;
@@ -453,6 +469,17 @@ export class CatalogueIndex {
     return this.#clock() - oldest >= this.#ttls[index.channel];
   }
 
+  /** Cold = below the cold target (capped at the channel
+   * target): the deck is small enough that the no-repeat window
+   * could exhaust it into the legacy path, so the sampler gets
+   * priority (see #sampleOnce). */
+  #isCold(index: ModeIndex): boolean {
+    return (
+      index.entries.size <
+      Math.min(this.#targets[index.channel], this.#samplerColdTargetEntries)
+    );
+  }
+
   /** Channels the sampler may spend on: legacy random/week always,
    * other windows only once demanded (seed on first use). */
   #sampleableChannels(): ModeIndex[] {
@@ -476,22 +503,32 @@ export class CatalogueIndex {
     ) {
       return;
     }
-    const intervalMs =
-      this.#samplerMaxPerMinute > 0
-        ? Math.ceil(60_000 / this.#samplerMaxPerMinute)
-        : 30_000;
+    const cold = this.#sampleableChannels().some(
+      (index) => this.#channelNeedsSampling(index) && this.#isCold(index),
+    );
+    const rate = cold
+      ? Math.max(this.#samplerMaxPerMinute, this.#samplerColdMaxPerMinute)
+      : this.#samplerMaxPerMinute;
+    const intervalMs = rate > 0 ? Math.ceil(60_000 / rate) : 30_000;
     this.#cancelScheduled = this.#scheduleDelay(() => {
       this.#cancelScheduled = null;
       void this.sampleOnce().then(() => this.scheduleSampler());
     }, intervalMs);
   }
 
-  /** One opportunistic sample. Spends a search token only when ALL
-   * spare-budget rules hold: no cooldown, bucket level at/above
-   * the floor, no pick waited on budget in the last 60s, and the
-   * sampler's own rate cap (default 2/min) has room. Never throws;
-   * failures are logged/metric-counted, stale entries keep
-   * serving. Returns true when a page was fetched. */
+  /** One opportunistic sample. Warm channels spend a search token
+   * only when ALL spare-budget rules hold: no cooldown, bucket
+   * level at/above the floor, no pick waited on budget in the
+   * last 60s, and the sampler's own rate cap (default 2/min) has
+   * room. Cold channels (below the cold target) get priority —
+   * exempt from the 60s pick-wait gate, a lower bucket floor
+   * (still leaving a token for picks), and a higher rate cap
+   * (default 6/min, well inside the 15/min global bucket) — so a
+   * freshly booted index fills instead of starving behind the
+   * very legacy picks its absence causes. Cooldown always
+   * applies. Never throws; failures are logged/metric-counted,
+   * stale entries keep serving. Returns true when a page was
+   * fetched. */
   sampleOnce(): Promise<boolean> {
     if (this.#sampling) return this.#sampling;
     this.#sampling = this.#sampleOnce().finally(() => {
@@ -505,10 +542,19 @@ export class CatalogueIndex {
     const index = this.#pickSampleChannel();
     if (index === null) return false;
     const mode = index.mode;
+    const cold = this.#isCold(index);
     if (this.#http.cooldownRemaining() > 0) return false;
-    if (this.#http.budgetLevel() < this.#samplerMinBucketLevel) return false;
-    if (this.#clock() - this.#http.lastBudgetWaitAt() < 60) return false;
-    if (!this.#rateWindowHasRoom()) return false;
+    const bucketFloor = cold
+      ? Math.min(this.#samplerMinBucketLevel, 2)
+      : this.#samplerMinBucketLevel;
+    if (this.#http.budgetLevel() < bucketFloor) return false;
+    if (!cold && this.#clock() - this.#http.lastBudgetWaitAt() < 60) {
+      return false;
+    }
+    const rateCap = cold
+      ? Math.max(this.#samplerMaxPerMinute, this.#samplerColdMaxPerMinute)
+      : this.#samplerMaxPerMinute;
+    if (!this.#rateWindowHasRoom(rateCap)) return false;
 
     let page: number;
     if (mode === "popular") {
@@ -530,7 +576,7 @@ export class CatalogueIndex {
         // Shrinking catalogue / empty random page: retry once on a
         // different page, still inside the sampler rate cap.
         this.#metrics?.catalogueEmptyPage();
-        if (this.#rateWindowHasRoom()) {
+        if (this.#rateWindowHasRoom(rateCap)) {
           let retry = this.#randomPage(index);
           if (retry === page) retry = page === 1 ? 2 : page - 1;
           await this.#fetchAndIngest(index.channel, retry, null, true);
@@ -558,6 +604,9 @@ export class CatalogueIndex {
     const legacyOrder = (index: ModeIndex): number =>
       index.channel === "popular:week" ? 0 : index.channel === "random" ? 1 : 2;
     needing.sort((a, b) => {
+      const aCold = this.#isCold(a) ? 0 : 1;
+      const bCold = this.#isCold(b) ? 0 : 1;
+      if (aCold !== bCold) return aCold - bCold;
       const aDemanded = a.lastDemandAt !== null ? 0 : 1;
       const bDemanded = b.lastDemandAt !== null ? 0 : 1;
       if (aDemanded !== bDemanded) return aDemanded - bDemanded;
@@ -581,12 +630,12 @@ export class CatalogueIndex {
     return 1 + Math.floor(this.#random() * numPages);
   }
 
-  #rateWindowHasRoom(): boolean {
+  #rateWindowHasRoom(rateCap: number): boolean {
     const now = this.#clock();
     this.#sampleTimestamps = this.#sampleTimestamps.filter(
       (at) => now - at < 60,
     );
-    return this.#sampleTimestamps.length < this.#samplerMaxPerMinute;
+    return this.#sampleTimestamps.length < rateCap;
   }
 
   async #fetchAndIngest(

@@ -182,15 +182,47 @@ describe("CatalogueIndex sampler", () => {
     expect(index.size("popular")).toBe(25);
     expect(index.numPages("random")).toBe(8000);
     expect(http.calls).toHaveLength(2);
+    // Default minEntries is at/below the warm-up seed, so the
+    // index serves from boot in both modes (no legacy detail
+    // token per card while the sampler fills the deck).
+    expect(index.draw("random", () => true)).not.toBeNull();
+    expect(index.draw("popular", () => true)).not.toBeNull();
+    expect(createSettings().catalogueMinEntries).toBeLessThanOrEqual(25);
   });
 
-  it("spends only spare budget: cooldown, bucket floor, recent wait", async () => {
+  it("cold channels get sampler priority; warm channels spend only spare budget", async () => {
     const clock = new FakeClock();
     const { index, http } = makeIndex(new FakeCatalogueHttp(), clock);
+    // Cooldown always blocks, even cold.
     http.cooldown = 30;
     expect(await index.sampleOnce()).toBe(false);
     http.cooldown = 0;
-    http.budget = 2; // below the >=3 floor: picks keep the bucket
+    // Cold bucket floor is 2 (leaves a token for picks).
+    http.budget = 1;
+    expect(await index.sampleOnce()).toBe(false);
+    http.budget = 2;
+    // Cold is exempt from the 60s pick-waited gate: the legacy
+    // picks caused by a cold index must not starve the sampler.
+    http.lastWait = clock.now - 10;
+    expect(await index.sampleOnce()).toBe(true);
+    expect(http.calls).toHaveLength(1);
+    // Popular head is sampled first.
+    expect(http.calls[0]).toContain("sort=popular-week");
+  });
+
+  it("warm channels keep the spare-budget gates", async () => {
+    const clock = new FakeClock();
+    const { index, http } = makeIndex(new FakeCatalogueHttp(), clock, {
+      samplerColdTargetEntries: 25,
+    });
+    // Fill both legacy channels past the cold target (popular
+    // ingest also joins random).
+    index.ingest(
+      "popular",
+      Array.from({ length: 25 }, (_u, i) => summary(1000 + i)),
+      { page: 1 },
+    );
+    http.budget = 2; // below the warm >=3 floor
     expect(await index.sampleOnce()).toBe(false);
     http.budget = 5;
     http.lastWait = clock.now - 10; // a pick waited 10s ago
@@ -199,19 +231,20 @@ describe("CatalogueIndex sampler", () => {
     http.lastWait = clock.now - 61;
     expect(await index.sampleOnce()).toBe(true);
     expect(http.calls).toHaveLength(1);
-    // Popular head is sampled first.
-    expect(http.calls[0]).toContain("sort=popular-week");
   });
 
-  it("caps sampler calls at 2/min", async () => {
+  it("cold sampler rate cap is 6/min, warm cap 2/min", async () => {
     const clock = new FakeClock();
     const { index, http } = makeIndex(new FakeCatalogueHttp(), clock, {
       popularTarget: 25,
     });
-    expect(await index.sampleOnce()).toBe(true); // popular page 1
-    expect(await index.sampleOnce()).toBe(true); // random page
-    expect(await index.sampleOnce()).toBe(false); // rate cap
-    expect(http.calls).toHaveLength(2);
+    // Popular fills to target on page 1; random stays cold, so
+    // the cold cap (6) governs until the window fills.
+    for (let i = 0; i < 6; i += 1) {
+      expect(await index.sampleOnce()).toBe(true);
+    }
+    expect(await index.sampleOnce()).toBe(false); // cold rate cap
+    expect(http.calls).toHaveLength(6);
     clock.advance(61);
     expect(await index.sampleOnce()).toBe(true);
   });
